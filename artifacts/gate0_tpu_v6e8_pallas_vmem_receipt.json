@@ -1,0 +1,91 @@
+{
+  "date": "2026-11-29",
+  "device_kind": "TPU v6 lite",
+  "usable_hbm_gib": 31.2422,
+  "jax_version": "0.12.1",
+  "libtpu_init_args": "--xla_tpu_scoped_vmem_limit_kib=65536 --xla_tpu_use_enhanced_launch_barrier=true",
+  "source_shard": "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4/experts_hlut4/hlut4_layer_01.bin[exp0]",
+  "int8_lut_scale": 0.021516452624103215,
+  "parity": {
+    "pallas_bf16_w1": {
+      "cos": 0.9999948,
+      "max_abs": 0.008077
+    },
+    "pallas_bf16_expert": {
+      "cos": 0.9999832,
+      "max_abs": 0.005295
+    },
+    "pallas_int8_w1": {
+      "cos": 0.999936,
+      "max_abs": 0.032238
+    },
+    "pallas_int8_expert": {
+      "cos": 0.9998227,
+      "max_abs": 0.017794
+    },
+    "xla_bf16_w1": {
+      "cos": 0.9999948,
+      "max_abs": 0.0080769
+    },
+    "xla_int8_w1": {
+      "cos": 0.9999375,
+      "max_abs": 0.0305169
+    }
+  },
+  "benchmarks": {
+    "M=8": {
+      "pallas_bf16_ms": 0.0635,
+      "pallas_bf16_tflops": 1.06,
+      "pallas_int8_ms": 0.0586,
+      "pallas_int8_tops": 1.14,
+      "xla_bf16_ms": 0.0584,
+      "xla_bf16_tflops": 1.15,
+      "xla_int8_ms": 0.0612,
+      "xla_int8_tops": 1.1
+    },
+    "M=64": {
+      "pallas_bf16_ms": 0.0585,
+      "pallas_bf16_tflops": 9.18,
+      "pallas_int8_ms": 0.0577,
+      "pallas_int8_tops": 9.31,
+      "xla_bf16_ms": 0.0588,
+      "xla_bf16_tflops": 9.14,
+      "xla_int8_ms": 0.0616,
+      "xla_int8_tops": 8.72
+    },
+    "M=512": {
+      "pallas_bf16_ms": 0.0701,
+      "pallas_bf16_tflops": 61.3,
+      "pallas_int8_ms": 0.0658,
+      "pallas_int8_tops": 65.3,
+      "xla_bf16_ms": 0.0603,
+      "xla_bf16_tflops": 71.18,
+      "xla_int8_ms": 0.0536,
+      "xla_int8_tops": 80.07
+    },
+    "M=2048": {
+      "pallas_bf16_ms": 0.1774,
+      "pallas_bf16_tflops": 96.86,
+      "pallas_int8_ms": 0.1567,
+      "pallas_int8_tops": 109.66,
+      "xla_bf16_ms": 0.0722,
+      "xla_bf16_tflops": 237.99,
+      "xla_int8_ms": 0.0764,
+      "xla_int8_tops": 224.76
+    },
+    "aggregate_multi_chip_M2048": {
+      "num_chips": 8,
+      "m_per_chip": 2048,
+      "total_m": 16384,
+      "pallas_bf16_ms": 0.2885,
+      "pallas_bf16_agg_tflops": 476.35,
+      "pallas_int8_ms": 0.2432,
+      "pallas_int8_agg_tops": 565.13,
+      "xla_bf16_ms": 0.2425,
+      "xla_bf16_agg_tflops": 566.72,
+      "xla_int8_ms": 0.2723,
+      "xla_int8_agg_tops": 504.76
+    }
+  },
+  "device_count": 8
+}
