@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+title: "ERNIE-5.5-Flash-Preview WHT128-HLUT4 TPU Runtime (v1.1.0-tpu-v6e-trillium): JAX/Pallas Mosaic VMEM & C++17 AVX-512/AVX2 Dual-Tier 300B Engine"
+message: "If you use this TPU runtime, Pallas Mosaic VMEM kernels, or C++17 routed-MoE engine, please cite this release and Baidu's upstream ERNIE-5.5-Flash-Preview."
+type: software
+version: "v1.1.0-tpu-v6e-trillium"
+date-released: "2026-11-29"
+repository-code: "https://github.com/bespokeontology/ernie55-flash-preview-tpu"
+url: "https://github.com/bespokeontology/ernie55-flash-preview-tpu/releases/tag/v1.1.0-tpu-v6e-trillium"
+license: Apache-2.0
+authors:
+  - name: "bespoke ontology"
+    affiliation: "the kitchen"
+  - name: "Baidu ERNIE 5.5 Flash Preview"
+    affiliation: "Local WHT128-HLUT4 Autonomous Co-Engineering (639,949-Token Trace)"
+  - name: "Google Gemini"
+    affiliation: "Google DeepMind (Gemini Carbon & Gemini Neon & Antigravity)"
+keywords:
+  - "ERNIE-5.5-Flash-Preview"
+  - "WHT128-HLUT4"
+  - "Google Cloud TPU"
+  - "TPU v6e-1"
+  - "TPU v5e-1"
+  - "JAX"
+  - "Pallas Mosaic"
+  - "VMEM"
+  - "AVX-512"
+  - "AVX2"
+  - "300B MoE"
+references:
+  - type: software
+    title: "ERNIE-5.5-Flash-Preview WHT128-HLUT4 (MI50 + Blackhole P150A Pure-C++17/20 Engine)"
+    authors:
+      - name: "bespoke ontology"
+    url: "https://github.com/bespokeontology/ernie55-flash-preview-wht128-hlut4"
+  - type: software
+    title: "ERNIE-5.5-Flash-Preview (Apache-2.0)"
+    authors:
+      - name: "Baidu ERNIE Team"
+    url: "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview"
+abstract: >-
+  Dual-tier Google Cloud TPU (TPU v6e-1 Trillium and TPU v5e-1 v5 lite) inference and
+  verification suite for the full 300B (14B active) ERNIE-5.5-Flash-Preview-WHT128-HLUT4
+  checkpoint (43-layer HCA/MLA-DSA backbone, 512 routed experts per MoE layer, lossless BF16
+  spine, 157.65 GiB unsplit runtime shards). Combines JAX/Pallas Mosaic TPU VMEM WHT128-HLUT4
+  BF16-LUT16 and INT8-LUT16 MXU kernels with a deterministic race-free pure-C++17 AVX-512F/AVX2
+  host routed-expert engine, a zero-cache HTTP/2 byte-range Hugging Face downloader, and a
+  pure-C++17 Zero-PII and Zero-Account-Linkage release verifier.

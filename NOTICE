@@ -1,0 +1,27 @@
+ERNIE-5.5-Flash-Preview WHT128-HLUT4 Google Cloud TPU Runtime (Pallas Mosaic VMEM + C++17 SIMD)
+Release: v1.1.0-tpu-v6e-trillium (Dual-Tier TPU v6e-1 Trillium & TPU v5e-1 v5 lite)
+SPDX-License-Identifier: Apache-2.0
+Copyright 2026 bespoke ontology (the kitchen)
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+This product executes quantized model weights and configuration assets derived from
+baidu/ERNIE-5.5-Flash-Preview-BF16 and baidu/vLLM-ERNIE:
+  Copyright 2026 Baidu, Inc. All Rights Reserved.
+  Licensed under the Apache License, Version 2.0.
+
+Co-authorship Attribution:
+  Google Cloud TPU Pallas Mosaic VMEM kernels, dual-tier TPU HBM / Host DDR / SSD
+  engine, pure-C++17 AVX-512F/AVX2 routed-MoE engine, zero-cache HTTP/2 byte-range
+  downloader, and Zero-PII verification suite co-authored by bespoke ontology
+  (the kitchen), Baidu ERNIE 5.5 Flash Preview (14B-active WHT128-HLUT4 running
+  locally on SB-M5-P2-192G across 639,949 uncompacted live tokens and 359,334
+  generated tokens in :3081, directly authoring ernie55_hf_pull.cpp,
+  ernie55_cpu_avx512_hlut4.cpp, ernie55_pallas_v6e.py, ernie55_tpu_fe.py, and
+  --redact-transcript; verifiable in artifacts/dsh-session-55d1fa0e-wave15-sanitized.zip),
+  and Google Gemini (Google DeepMind, Gemini Carbon & Gemini Neon & Antigravity).
+
+Modification Notice (Apache License, Version 2.0, Section 4(b)):
+  Consumes the unmodified Apache-2.0 WHT128-HLUT4 (4.125 bpw) expert shards and lossless
+  BF16/FP32 non-expert spine published at kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4
+  (derived strictly from baidu/ERNIE-5.5-Flash-Preview-BF16 with 0 fine-tuning and 0 refusal edits).
