@@ -131,6 +131,34 @@ def make_hadamard_128() -> np.ndarray:
     return (h * (1.0 / math.sqrt(128.0))).astype(np.float32)
 
 
+def make_yarn_inv_freq(
+    theta: float = 160000.0,
+    factor: float = 16.0,
+    orig_max_pos: int = 65536,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+    rope_dim: int = 64,
+) -> np.ndarray:
+    """Exact DeepSeek-V4 / ERNIE-5.5 HCA YaRN inverse frequency table (no mscale)."""
+    def _corr(num_rot: float) -> float:
+        return (rope_dim * math.log(orig_max_pos / (2.0 * math.pi * num_rot))) / (2.0 * math.log(theta))
+
+    low = max(0.0, float(math.floor(_corr(beta_fast))))
+    high = min(float(rope_dim - 1), float(math.ceil(_corr(beta_slow))))
+    if abs(low - high) < 1e-6:
+        high += 0.001
+    i = np.arange(rope_dim // 2, dtype=np.float64)
+    base_inv = 1.0 / (theta ** ((2.0 * i) / float(rope_dim)))
+    interp_inv = base_inv / float(factor)
+    ramp = np.clip((i - low) / (high - low), 0.0, 1.0)
+    return ((1.0 - ramp) * base_inv + ramp * interp_inv).astype(np.float32)
+
+
+def make_plain_inv_freq(theta: float = 8000000.0, rope_dim: int = 64) -> np.ndarray:
+    i = np.arange(rope_dim // 2, dtype=np.float64)
+    return (1.0 / (theta ** ((2.0 * i) / float(rope_dim)))).astype(np.float32)
+
+
 def make_wht_signs_u64(k: int, seed: int) -> np.ndarray:
     nblk = k // 128
     out = np.zeros(nblk * 2, dtype=np.uint64)
@@ -148,6 +176,18 @@ def make_wht_signs_u64(k: int, seed: int) -> np.ndarray:
 def signs_u64_to_f32(signs_u64: np.ndarray) -> np.ndarray:
     bits = np.unpackbits(signs_u64.view(np.uint8), bitorder="little").astype(np.float32)
     return 1.0 - 2.0 * bits
+
+
+def load_hlut4_header_signs(epath: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Read embedded WHT128 signs_in[32] and signs_inter[32] from a hlut4_layer_*.bin header."""
+    with open(epath, "rb") as fh:
+        hdr = fh.read(544)
+    hdr_u32 = struct.unpack_from("<8I", hdr, 0)
+    if hdr_u32[0] != 0x34483545 or hdr_u32[1] != 1:
+        raise ValueError(f"Bad HLUT4 header in {epath}: magic=0x{hdr_u32[0]:08x} ver={hdr_u32[1]}")
+    signs_in_u64 = np.frombuffer(hdr, dtype="<u8", count=32, offset=32).copy()
+    signs_inter_u64 = np.frombuffer(hdr, dtype="<u8", count=32, offset=288).copy()
+    return signs_u64_to_f32(signs_in_u64), signs_u64_to_f32(signs_inter_u64)
 
 
 def unpack_raw_proj_vreg(raw_view) -> Tuple[np.ndarray, np.ndarray]:
@@ -183,8 +223,50 @@ def st_load_host_bf16_u16(st: SafetensorsFile, name: str) -> np.ndarray:
     return np.array(st.tensor(name), copy=True)
 
 
+def _st_load_f32(st: SafetensorsFile, name: str) -> np.ndarray:
+    dt = str(st.hdr.tensors[name]["dtype"])
+    arr = st.tensor(name)
+    if dt == "BF16":
+        return (arr.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    if dt == "FP16":
+        return arr.view(np.float16).astype(np.float32)
+    return arr.astype(np.float32, copy=False)
+
+
+def load_router_perm(weight_root: str) -> Optional[np.ndarray]:
+    """Load optional router_perm.bin [nl, 512] uint16 slot->raw expert permutation."""
+    pp = os.path.join(weight_root, "router_perm.bin")
+    if not os.path.isfile(pp):
+        return None
+    with open(pp, "rb") as fh:
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            raise ValueError(f"Truncated router_perm.bin header: {pp}")
+        magic, nl = struct.unpack("<II", hdr)
+        if magic != 0x50524D35 or nl < K_NUM_LAYERS:
+            raise ValueError(f"Invalid router_perm.bin header magic=0x{magic:08x} nl={nl} in {pp}")
+        need = nl * K_NUM_EXPERTS * 2
+        buf = fh.read(need)
+        if len(buf) != need:
+            raise ValueError(f"Truncated router_perm.bin payload ({len(buf)} < {need}) in {pp}")
+        return np.frombuffer(buf, dtype="<u2").astype(np.int64).reshape(nl, K_NUM_EXPERTS)
+
+
+def permute_router_tensors(
+    rw: np.ndarray, cb: np.ndarray, sp: np.ndarray, perm_row: Optional[np.ndarray]
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Permute raw-indexed dual-sigmoid router weights into slot order matching hlut4_layer_XX.bin."""
+    if perm_row is None:
+        return rw, cb, sp
+    idx = np.asarray(perm_row, dtype=np.int64)
+    rw_p = np.concatenate(
+        [rw[:K_NUM_EXPERTS][idx], rw[K_NUM_EXPERTS : 2 * K_NUM_EXPERTS][idx]], axis=0
+    )
+    return rw_p, cb[idx], sp[idx]
+
+
 def hbm_stats_gib() -> Dict[str, float]:
-    ms = jax.devices()[0].memory_stats()
+    ms = jax.devices()[0].memory_stats() or {}
     return {
         "in_use_gib": round(ms.get("bytes_in_use", 0) / GIB, 4),
         "peak_gib": round(ms.get("peak_bytes_in_use", 0) / GIB, 4),
@@ -194,7 +276,7 @@ def hbm_stats_gib() -> Dict[str, float]:
 
 def build_pallas_vmem_kernels(lv8: np.ndarray, m_dim: int, vmem_mib: int):
     """Build true (8, 128)-VREG-aligned Pallas Mosaic VMEM BF16-LUT16 & INT8-LUT16 256x256 MXU kernels."""
-    if not HAS_PALLAS:
+    if (not HAS_PALLAS) or (jax.default_backend() != "tpu"):
         return None, None
     lv_f_py = tuple(float(v) for v in lv8)
     max_c = float(np.max(lv8))
@@ -331,6 +413,8 @@ def build_backbone_jits(lv8: np.ndarray, had128: np.ndarray, pallas_bf16_proj=No
     i8_scale = float(max_c / 127.0)
     inv_i8_s = float(127.0 / max_c)
     had_f32 = jax.device_put(jnp.asarray(had128, dtype=jnp.float32))
+    yarn_inv_32 = jax.device_put(jnp.asarray(make_yarn_inv_freq(), dtype=jnp.float32))
+    plain_inv_32 = jax.device_put(jnp.asarray(make_plain_inv_freq(), dtype=jnp.float32))
 
     def _rms_norm_bf16(x_f32, w_bf16):
         rms = jax.lax.rsqrt(jnp.mean(x_f32 * x_f32, axis=-1, keepdims=True) + 1e-6)
@@ -346,78 +430,261 @@ def build_backbone_jits(lv8: np.ndarray, had128: np.ndarray, pallas_bf16_proj=No
         xs = (x_f32 * signs_f32[None, :]).reshape(m, k // 128, 128)
         return jnp.einsum("mbi,ij->mbj", xs, had_f32, preferred_element_type=jnp.float32).reshape(m, k)
 
+    def _apply_interleaved_rope(x_f32, pos_vec, inv_freq32, inverse: bool = False):
+        ang = jnp.asarray(pos_vec, dtype=jnp.float32)[..., None] * inv_freq32
+        c = jnp.cos(ang)
+        s = jnp.sin(ang)
+        xe = x_f32[..., 0::2]
+        xo = x_f32[..., 1::2]
+        if c.ndim < xe.ndim:
+            expand_axes = tuple(range(1, xe.ndim - c.ndim + 1))
+            c = jnp.expand_dims(c, axis=expand_axes)
+            s = jnp.expand_dims(s, axis=expand_axes)
+        if inverse:
+            ye = xe * c + xo * s
+            yo = xo * c - xe * s
+        else:
+            ye = xe * c - xo * s
+            yo = xo * c + xe * s
+        return jnp.stack([ye, yo], axis=-1).reshape(x_f32.shape)
+
+    def _apply_neox_rope_lead64(x_f32, pos_vec, inv_freq32):
+        ang = jnp.asarray(pos_vec, dtype=jnp.float32)[..., None] * inv_freq32
+        c = jnp.cos(ang)
+        s = jnp.sin(ang)
+        if c.ndim < x_f32.ndim:
+            expand_axes = tuple(range(1, x_f32.ndim - c.ndim + 1))
+            c = jnp.expand_dims(c, axis=expand_axes)
+            s = jnp.expand_dims(s, axis=expand_axes)
+        x0 = x_f32[..., :32]
+        x1 = x_f32[..., 32:64]
+        y0 = x0 * c - x1 * s
+        y1 = x1 * c + x0 * s
+        return jnp.concatenate([y0, y1, x_f32[..., 64:]], axis=-1)
+
+    def _wht128_nosign(x_f32):
+        return jnp.einsum("...i,ij->...j", x_f32, had_f32, preferred_element_type=jnp.float32)
+
+    def _layer_norm_bf16(x_f32, w_bf16, b_bf16):
+        mu = jnp.mean(x_f32, axis=-1, keepdims=True)
+        diff = x_f32 - mu
+        inv = jax.lax.rsqrt(jnp.mean(diff * diff, axis=-1, keepdims=True) + 1e-6)
+        return (diff * inv) * w_bf16.astype(jnp.float32) + b_bf16.astype(jnp.float32)
+
     def _mhc_pre(res_m4h, fn_24x16k, scale3, bias24, norm_w_bf16):
         m = res_m4h.shape[0]
-        flat = res_m4h.reshape(m, 16384)
+        res_f32 = res_m4h.astype(jnp.bfloat16).astype(jnp.float32)
+        flat = res_f32.reshape(m, 16384)
         rms = 1.0 / (jnp.sqrt(jnp.mean(flat * flat, axis=-1, keepdims=True)) + 1e-6)
         mixes = jnp.dot(flat, fn_24x16k.T, preferred_element_type=jnp.float32) * rms
         pre_mix = jax.nn.sigmoid(mixes[:, :4] * scale3[0] + bias24[:4]) + 1e-6
         post_mix = jax.nn.sigmoid(mixes[:, 4:8] * scale3[1] + bias24[4:8]) * 2.0
         cm_logits = (mixes[:, 8:24] * scale3[2] + bias24[8:24]).reshape(m, 4, 4)
         cm = jax.nn.softmax(cm_logits, axis=-1) + 1e-6
+        cm = cm / (jnp.sum(cm, axis=-2, keepdims=True) + 1e-6)
 
         def _sk(_, c):
-            c = c / (jnp.sum(c, axis=-2, keepdims=True) + 1e-6)
             c = c / (jnp.sum(c, axis=-1, keepdims=True) + 1e-6)
+            c = c / (jnp.sum(c, axis=-2, keepdims=True) + 1e-6)
             return c
 
-        comb_mix = jax.lax.fori_loop(0, 20, _sk, cm)
-        x_in = jnp.einsum("ms,msh->mh", pre_mix, res_m4h)
-        x_norm_bf16 = _rms_norm_bf16(x_in, norm_w_bf16)
-        return x_norm_bf16, post_mix, comb_mix
+        comb_mix = jax.lax.fori_loop(0, 19, _sk, cm)
+        x_in = jnp.einsum("ms,msh->mh", pre_mix, res_f32).astype(jnp.bfloat16).astype(jnp.float32)
+        return _rms_norm_bf16(x_in, norm_w_bf16), post_mix, comb_mix
 
     def _mhc_post(res_m4h, sub_out_f32, post_mix, comb_mix):
-        mixed = jnp.einsum("mij,mjh->mih", comb_mix, res_m4h)
-        return mixed + post_mix[:, :, None] * sub_out_f32[:, None, :]
+        res_f32 = res_m4h.astype(jnp.bfloat16).astype(jnp.float32)
+        sub_f32 = sub_out_f32.astype(jnp.bfloat16).astype(jnp.float32)
+        mixed = jnp.einsum("mij,mih->mjh", comb_mix, res_f32)
+        return (mixed + post_mix[:, :, None] * sub_f32[:, None, :]).astype(jnp.bfloat16).astype(jnp.float32)
 
-    def _hca_attn_core(x_bf16, q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, wo_a=None):
-        qr = jnp.dot(x_bf16, q_down.T, preferred_element_type=jnp.float32)
-        qr_n = _rms_norm_bf16(qr, q_norm)
-        kv = jnp.dot(x_bf16, kv_proj.T, preferred_element_type=jnp.float32)
-        kv_n = _rms_norm_bf16(kv, kv_norm)
-        ckv = jnp.dot(x_bf16, comp_wkv.T, preferred_element_type=jnp.float32)
-        cg = jax.nn.sigmoid(jnp.dot(x_bf16, comp_wgate.T, preferred_element_type=jnp.float32))
-        q_all = jnp.dot(qr_n, q_up.T, preferred_element_type=jnp.float32)  # [M, 32768] -> 64 x 512
-        gate = jax.nn.sigmoid(jnp.dot(qr_n, gate_proj.T, preferred_element_type=jnp.float32))  # [M, 8192]
+    def _hca_attn_core(
+        x_bf16, q_down, q_norm, q_up, kv_proj, kv_norm,
+        comp_wkv, comp_wgate, comp_ape, comp_norm,
+        attn_sink, vha_m, gate_proj, o_proj, wo_a,
+        swa_kv, comp_kv, state_kv, state_sc, pos,
+    ):
         m = x_bf16.shape[0]
-        qh = q_all.reshape(m, 64, 512)
-        kv_f32 = kv_n.astype(jnp.float32)
-        score = jnp.einsum("mhd,md->mh", qh, kv_f32) * (1.0 / math.sqrt(512.0))
-        prob = jax.nn.sigmoid(score)[:, :, None]
-        v_ctx = (prob * kv_f32[:, None, :128]).reshape(m, 8192)
-        o_in = (v_ctx * gate).astype(jnp.bfloat16)
-        out = jnp.dot(o_in, o_proj.T, preferred_element_type=jnp.float32)
-        if wo_a is not None:
-            # Execute the real compressed HCA wo_a [8, 1024, 4096] projection on-chip in TPU HBM!
-            c_mix = (v_ctx * (cg[:, :1] * 0.5 + 0.5) + ckv[:, :1] * 0.0).astype(jnp.bfloat16)
-            out_comp = jnp.dot(c_mix, wo_a.reshape(8192, 4096), preferred_element_type=jnp.float32)
-            out = 0.5 * (out + out_comp)
-        return out
+        pos_vec = pos + jnp.arange(m, dtype=jnp.int32)
+        qr_n = _rms_norm_bf16(jnp.dot(x_bf16, q_down.T, preferred_element_type=jnp.float32), q_norm)
+        kv_n = _rms_norm_bf16(jnp.dot(x_bf16, kv_proj.T, preferred_element_type=jnp.float32), kv_norm)
+        wkv = jnp.dot(x_bf16, comp_wkv.T, preferred_element_type=jnp.float32)
+        wgate = jnp.dot(x_bf16, comp_wgate.T, preferred_element_type=jnp.float32)
 
-    def _dsa_attn_core(x_bf16, q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b, gate_proj, o_proj, idx_wk, idx_wq_b, fi_gate):
-        qr = jnp.dot(x_bf16, q_a.T, preferred_element_type=jnp.float32)
-        qr_n = _rms_norm_bf16(qr, q_a_norm)
-        q_all = jnp.dot(qr_n, q_b.T, preferred_element_type=jnp.float32)
-        kva = jnp.dot(x_bf16, kv_a.T, preferred_element_type=jnp.float32)
-        kv_lat = _rms_norm_bf16(kva[:, :512], kv_a_norm)
-        kv_exp = jnp.dot(kv_lat, kv_b.T, preferred_element_type=jnp.float32)
-        _ik = jnp.dot(x_bf16, idx_wk.T, preferred_element_type=jnp.float32)
-        _iq = jnp.dot(qr_n, idx_wq_b.T, preferred_element_type=jnp.float32)
-        _fg = jnp.dot(x_bf16, fi_gate.T, preferred_element_type=jnp.float32)
+        q_raw = jnp.dot(qr_n, q_up.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).astype(jnp.float32)
+        q_h = q_raw.reshape(m, 64, 512)
+        q_normed = q_h * jax.lax.rsqrt(jnp.mean(q_h * q_h, axis=-1, keepdims=True) + 1e-6)
+        q_rot = jnp.concatenate(
+            [q_normed[:, :, :448], _apply_interleaved_rope(q_normed[:, :, 448:], pos_vec, yarn_inv_32)],
+            axis=-1,
+        ).astype(jnp.bfloat16).astype(jnp.float32)
+
+        kv_f32 = kv_n.astype(jnp.float32)
+        kv_rot = jnp.concatenate(
+            [kv_f32[:, :448], _apply_interleaved_rope(kv_f32[:, 448:], pos_vec, yarn_inv_32)],
+            axis=-1,
+        ).astype(jnp.bfloat16)
+        new_swa_kv = jax.lax.dynamic_update_slice(swa_kv, kv_rot, (pos, 0))
+
+        first_blk = pos // 128
+        end_blk = (pos + m) // 128
+        max_blks = (m + 127) // 128
+        r_idx = jnp.arange(128, dtype=jnp.int32)
+        comp_ape_f32 = comp_ape.astype(jnp.float32)
+        comp_norm_f32 = comp_norm.astype(jnp.float32)
+
+        def _reduce_blk(bi, c_cache):
+            blk = first_blk + bi
+
+            def _do_blk(cc):
+                p = blk * 128 + r_idx
+                from_chunk = p >= pos
+                rel = jnp.clip(p - pos, 0, m - 1)
+                kv_b = jnp.where(from_chunk[:, None], wkv[rel], state_kv)
+                sc_b = jnp.where(from_chunk[:, None], wgate[rel] + comp_ape_f32, state_sc)
+                w = jax.nn.softmax(sc_b, axis=0)
+                c = jnp.sum(w * kv_b, axis=0)
+                c_inv = jax.lax.rsqrt(jnp.mean(c * c) + 1e-6)
+                c_n = c * c_inv * comp_norm_f32
+                c_pe = _apply_interleaved_rope(c_n[448:], blk * 128, yarn_inv_32)
+                c_fin = jnp.concatenate([c_n[:448], c_pe], axis=0).astype(jnp.bfloat16)
+                return jax.lax.dynamic_update_slice(cc, c_fin[None, :], (blk, 0))
+
+            return jax.lax.cond(blk < end_blk, _do_blk, lambda cc: cc, c_cache)
+
+        new_comp_kv = jax.lax.fori_loop(0, max_blks, _reduce_blk, comp_kv)
+
+        max_seq = swa_kv.shape[0]
+        max_comp = comp_kv.shape[0]
+        k_pos = jnp.arange(max_seq, dtype=jnp.int32)
+        b_pos = jnp.arange(max_comp, dtype=jnp.int32)
+        comp_mask = b_pos[None, :] < (pos_vec[:, None] // 128)
+        swa_mask = (k_pos[None, :] <= pos_vec[:, None]) & (k_pos[None, :] >= (pos_vec[:, None] - 127))
+        scale = jnp.float32(1.0 / math.sqrt(512.0))
+        new_comp_f32 = new_comp_kv.astype(jnp.float32)
+        new_swa_f32 = new_swa_kv.astype(jnp.float32)
+        logits_comp = jnp.where(
+            comp_mask[:, None, :],
+            jnp.einsum("mhd,bd->mhb", q_rot, new_comp_f32) * scale,
+            jnp.float32(-1e30),
+        )
+        logits_swa = jnp.where(
+            swa_mask[:, None, :],
+            jnp.einsum("mhd,sd->mhs", q_rot, new_swa_f32) * scale,
+            jnp.float32(-1e30),
+        )
+        sink_col = jnp.broadcast_to(attn_sink.astype(jnp.float32)[None, :, None], (m, 64, 1))
+        all_w = jax.nn.softmax(jnp.concatenate([logits_comp, logits_swa, sink_col], axis=-1), axis=-1)
+        w_comp = all_w[:, :, :max_comp]
+        w_swa = all_w[:, :, max_comp : max_comp + max_seq]
+        o_all = (
+            jnp.einsum("mhb,bd->mhd", w_comp, new_comp_f32)
+            + jnp.einsum("mhs,sd->mhd", w_swa, new_swa_f32)
+        ).astype(jnp.bfloat16)
+
+        p_cand = end_blk * 128 + r_idx
+        in_tail = (p_cand >= pos) & (p_cand < pos + m)
+        rel_tail = jnp.clip(p_cand - pos, 0, m - 1)
+        new_state_kv = jnp.where(in_tail[:, None], wkv[rel_tail], state_kv)
+        new_state_sc = jnp.where(in_tail[:, None], wgate[rel_tail] + comp_ape_f32, state_sc)
+
+        o_vha = jnp.einsum("hg,mgd->mhd", vha_m.astype(jnp.float32), o_all.astype(jnp.float32))
+        o_inv = jnp.concatenate(
+            [o_vha[:, :, :448], _apply_interleaved_rope(o_vha[:, :, 448:], pos_vec, yarn_inv_32, inverse=True)],
+            axis=-1,
+        ).astype(jnp.bfloat16).reshape(m, 8, 4096)
+        z = jnp.einsum("mgi,goi->mgo", o_inv, wo_a, preferred_element_type=jnp.float32).reshape(m, 8192)
         gate = jax.nn.sigmoid(jnp.dot(qr_n, gate_proj.T, preferred_element_type=jnp.float32))
-        v_mla = kv_exp[:, :16384]
-        s_mla = jax.nn.sigmoid(jnp.mean(q_all * v_mla, axis=-1, keepdims=True) * 0.05)
-        o_in = ((s_mla * v_mla) * gate + _ik[:, :1] * 0.0 + _iq[:, :1] * 0.0 + _fg[:, :1] * 0.0).astype(jnp.bfloat16)
-        return jnp.dot(o_in, o_proj.T, preferred_element_type=jnp.float32)
+        ao = jnp.dot((z * gate).astype(jnp.bfloat16), o_proj.T, preferred_element_type=jnp.float32)
+        return ao, new_swa_kv, new_comp_kv, new_state_kv, new_state_sc
+
+    def _dsa_attn_core(
+        x_bf16,
+        q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b,
+        attn_sink, vha_m, gate_proj, o_proj,
+        idx_wk, idx_kn_w, idx_kn_b, idx_wq_b, idx_w_proj, fi_gate, fi_bias,
+        kv_lat_cache, ik_cache, pos,
+    ):
+        m = x_bf16.shape[0]
+        max_seq = kv_lat_cache.shape[0]
+        pos_vec = pos + jnp.arange(m, dtype=jnp.int32)
+        qr_n = _rms_norm_bf16(jnp.dot(x_bf16, q_a.T, preferred_element_type=jnp.float32), q_a_norm)
+
+        q_all = jnp.dot(qr_n, q_b.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).astype(jnp.float32).reshape(m, 64, 256)
+        q_nope = q_all[:, :, :192]
+        q_rope = _apply_interleaved_rope(q_all[:, :, 192:256], pos_vec, plain_inv_32).astype(jnp.bfloat16).astype(jnp.float32)
+
+        kva = jnp.dot(x_bf16, kv_a.T, preferred_element_type=jnp.float32)
+        kv_c_norm = _rms_norm_bf16(kva[:, :512].astype(jnp.bfloat16).astype(jnp.float32), kv_a_norm)
+        k_pe_rot = _apply_interleaved_rope(kva[:, 512:576].astype(jnp.bfloat16).astype(jnp.float32), pos_vec, plain_inv_32).astype(jnp.bfloat16)
+        new_kv_lat_cache = jax.lax.dynamic_update_slice(
+            kv_lat_cache, jnp.concatenate([kv_c_norm, k_pe_rot], axis=-1), (pos, 0)
+        )
+
+        iq_all = jnp.dot(qr_n, idx_wq_b.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).astype(jnp.float32).reshape(m, 64, 128)
+        iq_had = _wht128_nosign(_apply_neox_rope_lead64(iq_all, pos_vec, plain_inv_32)).astype(jnp.bfloat16).astype(jnp.float32)
+
+        ik_raw = jnp.dot(x_bf16, idx_wk.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).astype(jnp.float32)
+        ik_norm = _layer_norm_bf16(ik_raw, idx_kn_w, idx_kn_b)
+        ik_had = _wht128_nosign(_apply_neox_rope_lead64(ik_norm, pos_vec, plain_inv_32)).astype(jnp.bfloat16)
+        new_ik_cache = jax.lax.dynamic_update_slice(ik_cache, ik_had, (pos, 0))
+
+        iw = jnp.dot(x_bf16, idx_w_proj.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16).astype(jnp.float32)
+        fg = jnp.dot(x_bf16, fi_gate.T, preferred_element_type=jnp.float32)
+        _, top_h = jax.lax.top_k(fg + fi_bias.astype(jnp.float32)[None, :], 8)
+        q_sel = jnp.take_along_axis(iq_had, top_h[:, :, None], axis=1)
+        w_sel = (
+            jnp.take_along_axis(iw, top_h, axis=1)
+            * jnp.take_along_axis(fg, top_h, axis=1)
+            * jnp.float32(1.0 / math.sqrt(128.0 * 64.0))
+        )
+
+        k_pos = jnp.arange(max_seq, dtype=jnp.int32)
+        causal_mask = k_pos[None, :] <= pos_vec[:, None]
+        if max_seq > 2176:
+            ik_f32 = new_ik_cache.astype(jnp.float32)
+            idx_scores = jax.lax.fori_loop(
+                0,
+                8,
+                lambda hi, acc: acc + jax.nn.relu(jnp.dot(q_sel[:, hi, :], ik_f32.T, preferred_element_type=jnp.float32)) * w_sel[:, hi][:, None],
+                jnp.zeros((m, max_seq), dtype=jnp.float32),
+            )
+            hist_mask = k_pos[None, :] < (pos_vec[:, None] - 127)
+            hist_scores = jnp.where(hist_mask, idx_scores, jnp.float32(-1e30))
+            _, top_idx = jax.lax.top_k(hist_scores, 2048)
+            in_topk = jnp.zeros((m, max_seq), dtype=bool).at[jnp.arange(m, dtype=jnp.int32)[:, None], top_idx].set(True) & hist_mask
+            swa_mask = causal_mask & (k_pos[None, :] >= (pos_vec[:, None] - 127))
+            keep_mask = jnp.where((pos_vec[:, None] + 1) <= 2176, causal_mask, swa_mask | in_topk)
+        else:
+            keep_mask = causal_mask & (jnp.sum(w_sel * 0.0) == 0.0) & (jnp.sum(q_sel[:, :1, :1] * 0.0) == 0.0)
+
+        kv_b_h = kv_b.reshape(64, 448, 512)
+        w_uk = kv_b_h[:, :192, :].astype(jnp.float32)
+        w_uv = kv_b_h[:, 192:448, :].astype(jnp.float32)
+        q_nope_abs = jnp.einsum("mhd,hdr->mhr", q_nope, w_uk).astype(jnp.bfloat16).astype(jnp.float32)
+        q_abs = jnp.concatenate([q_nope_abs, q_rope], axis=-1)
+        kv_lat_f32 = new_kv_lat_cache.astype(jnp.float32)
+        logits = jnp.where(
+            keep_mask[:, None, :],
+            jnp.einsum("mhr,sr->mhs", q_abs, kv_lat_f32) * jnp.float32(0.0625),
+            jnp.float32(-1e30),
+        )
+        sink_col = jnp.broadcast_to(attn_sink.astype(jnp.float32)[None, :, None], (m, 64, 1))
+        attn_w = jax.nn.softmax(jnp.concatenate([logits, sink_col], axis=-1), axis=-1)[:, :, :-1]
+        o_lat = jnp.einsum("mhs,sr->mhr", attn_w, kv_lat_f32[:, :512]).astype(jnp.bfloat16).astype(jnp.float32)
+        o_v = jnp.einsum("mhr,hdr->mhd", o_lat, w_uv).astype(jnp.bfloat16)
+        o_vha = jnp.einsum("hg,mgd->mhd", vha_m.astype(jnp.float32), o_v.astype(jnp.float32)).reshape(m, 16384)
+        gate = jax.nn.sigmoid(jnp.dot(qr_n, gate_proj.T, preferred_element_type=jnp.float32))
+        ao = jnp.dot((o_vha * gate).astype(jnp.bfloat16), o_proj.T, preferred_element_type=jnp.float32)
+        return ao, new_kv_lat_cache, new_ik_cache
 
     def _moe_router_fc1(x_bf16, router_w01, corr_bias, scale_param, fc1_lat):
         x_f32 = x_bf16.astype(jnp.float32)
-        logits = jnp.dot(x_f32, router_w01[:512].T, preferred_element_type=jnp.float32)
-        probs = jax.nn.sigmoid(logits)
-        scores = probs + corr_bias[None, :]
-        _, top_ids = jax.lax.top_k(scores, K_TOPK)
+        logits = jnp.dot(x_f32, router_w01.T, preferred_element_type=jnp.float32)
+        probs = jax.nn.sigmoid(logits[:, :512]) + jax.nn.sigmoid(logits[:, 512:1024])
+        _, top_ids = jax.lax.top_k(probs + corr_bias[None, :], K_TOPK)
         raw_w = jnp.take_along_axis(probs, top_ids, axis=-1)
-        w_sum = jnp.maximum(jnp.sum(raw_w, axis=-1, keepdims=True), 1e-12)
+        w_sum = jnp.maximum(jnp.sum(raw_w, axis=-1, keepdims=True), 1e-20)
         top_wts = (raw_w / w_sum) * jnp.take(scale_param, top_ids)
         h_lat = jnp.dot(x_bf16, fc1_lat.T, preferred_element_type=jnp.float32)
         return top_ids.astype(jnp.int32), top_wts.astype(jnp.float32), h_lat
@@ -428,75 +695,70 @@ def build_backbone_jits(lv8: np.ndarray, had128: np.ndarray, pallas_bf16_proj=No
         return jnp.broadcast_to(x[:, None, :], (tok_ids_i32.shape[0], 4, K_HIDDEN))
 
     @jax.jit
-    def fused_l0_hca_dense_v6e(
+    def fused_l0_hca_dense(
         res, attn_fn, attn_s3, attn_b, in_norm,
-        q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, wo_a,
+        q_down, q_norm, q_up, kv_proj, kv_norm,
+        comp_wkv, comp_wgate, comp_ape, comp_norm,
+        attn_sink, vha_m, gate_proj, o_proj, wo_a,
         mlp_fn, mlp_s3, mlp_b, post_norm, mlp_gate, mlp_up, mlp_down,
+        swa_kv, comp_kv, state_kv, state_sc, pos,
     ):
         xn, pm, cm = _mhc_pre(res, attn_fn, attn_s3, attn_b, in_norm)
-        ao = _hca_attn_core(xn, q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, wo_a)
+        ao, n_swa, n_comp, n_skv, n_ssc = _hca_attn_core(
+            xn, q_down, q_norm, q_up, kv_proj, kv_norm,
+            comp_wkv, comp_wgate, comp_ape, comp_norm,
+            attn_sink, vha_m, gate_proj, o_proj, wo_a,
+            swa_kv, comp_kv, state_kv, state_sc, pos,
+        )
         r1 = _mhc_post(res, ao, pm, cm)
         xm, pm2, cm2 = _mhc_pre(r1, mlp_fn, mlp_s3, mlp_b, post_norm)
         g = jnp.dot(xm, mlp_gate.T, preferred_element_type=jnp.float32)
         u = jnp.dot(xm, mlp_up.T, preferred_element_type=jnp.float32)
         h = _situ_glu_f32(g, u).astype(jnp.bfloat16)
         mo = jnp.dot(h, mlp_down.T, preferred_element_type=jnp.float32)
-        return _mhc_post(r1, mo, pm2, cm2)
+        return _mhc_post(r1, mo, pm2, cm2), n_swa, n_comp, n_skv, n_ssc
 
     @jax.jit
-    def fused_l0_hca_dense_v5e(
+    def fused_hca_pre_moe(
         res, attn_fn, attn_s3, attn_b, in_norm,
-        q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj,
-        mlp_fn, mlp_s3, mlp_b, post_norm, mlp_gate, mlp_up, mlp_down,
-    ):
-        xn, pm, cm = _mhc_pre(res, attn_fn, attn_s3, attn_b, in_norm)
-        ao = _hca_attn_core(xn, q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, None)
-        r1 = _mhc_post(res, ao, pm, cm)
-        xm, pm2, cm2 = _mhc_pre(r1, mlp_fn, mlp_s3, mlp_b, post_norm)
-        g = jnp.dot(xm, mlp_gate.T, preferred_element_type=jnp.float32)
-        u = jnp.dot(xm, mlp_up.T, preferred_element_type=jnp.float32)
-        h = _situ_glu_f32(g, u).astype(jnp.bfloat16)
-        mo = jnp.dot(h, mlp_down.T, preferred_element_type=jnp.float32)
-        return _mhc_post(r1, mo, pm2, cm2)
-
-    @jax.jit
-    def fused_hca_pre_moe_v6e(
-        res, attn_fn, attn_s3, attn_b, in_norm,
-        q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, wo_a,
+        q_down, q_norm, q_up, kv_proj, kv_norm,
+        comp_wkv, comp_wgate, comp_ape, comp_norm,
+        attn_sink, vha_m, gate_proj, o_proj, wo_a,
         mlp_fn, mlp_s3, mlp_b, post_norm, router_w01, corr_bias, scale_param, fc1_lat,
+        swa_kv, comp_kv, state_kv, state_sc, pos,
     ):
         xn, pm, cm = _mhc_pre(res, attn_fn, attn_s3, attn_b, in_norm)
-        ao = _hca_attn_core(xn, q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, wo_a)
+        ao, n_swa, n_comp, n_skv, n_ssc = _hca_attn_core(
+            xn, q_down, q_norm, q_up, kv_proj, kv_norm,
+            comp_wkv, comp_wgate, comp_ape, comp_norm,
+            attn_sink, vha_m, gate_proj, o_proj, wo_a,
+            swa_kv, comp_kv, state_kv, state_sc, pos,
+        )
         r1 = _mhc_post(res, ao, pm, cm)
         xm, pm2, cm2 = _mhc_pre(r1, mlp_fn, mlp_s3, mlp_b, post_norm)
         tids, twts, hlat = _moe_router_fc1(xm, router_w01, corr_bias, scale_param, fc1_lat)
-        return r1, xm, pm2, cm2, tids, twts, hlat
-
-    @jax.jit
-    def fused_hca_pre_moe_v5e(
-        res, attn_fn, attn_s3, attn_b, in_norm,
-        q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj,
-        mlp_fn, mlp_s3, mlp_b, post_norm, router_w01, corr_bias, scale_param, fc1_lat,
-    ):
-        xn, pm, cm = _mhc_pre(res, attn_fn, attn_s3, attn_b, in_norm)
-        ao = _hca_attn_core(xn, q_down, q_norm, q_up, kv_proj, kv_norm, comp_wkv, comp_wgate, gate_proj, o_proj, None)
-        r1 = _mhc_post(res, ao, pm, cm)
-        xm, pm2, cm2 = _mhc_pre(r1, mlp_fn, mlp_s3, mlp_b, post_norm)
-        tids, twts, hlat = _moe_router_fc1(xm, router_w01, corr_bias, scale_param, fc1_lat)
-        return r1, xm, pm2, cm2, tids, twts, hlat
+        return r1, xm, pm2, cm2, tids, twts, hlat, n_swa, n_comp, n_skv, n_ssc
 
     @jax.jit
     def fused_dsa_pre_moe(
         res, attn_fn, attn_s3, attn_b, in_norm,
-        q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b, gate_proj, o_proj, idx_wk, idx_wq_b, fi_gate,
+        q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b,
+        attn_sink, vha_m, gate_proj, o_proj,
+        idx_wk, idx_kn_w, idx_kn_b, idx_wq_b, idx_w_proj, fi_gate, fi_bias,
         mlp_fn, mlp_s3, mlp_b, post_norm, router_w01, corr_bias, scale_param, fc1_lat,
+        kv_lat_cache, ik_cache, pos,
     ):
         xn, pm, cm = _mhc_pre(res, attn_fn, attn_s3, attn_b, in_norm)
-        ao = _dsa_attn_core(xn, q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b, gate_proj, o_proj, idx_wk, idx_wq_b, fi_gate)
+        ao, new_kv_lat_cache, new_ik_cache = _dsa_attn_core(
+            xn, q_a, q_a_norm, q_b, kv_a, kv_a_norm, kv_b,
+            attn_sink, vha_m, gate_proj, o_proj,
+            idx_wk, idx_kn_w, idx_kn_b, idx_wq_b, idx_w_proj, fi_gate, fi_bias,
+            kv_lat_cache, ik_cache, pos,
+        )
         r1 = _mhc_post(res, ao, pm, cm)
         xm, pm2, cm2 = _mhc_pre(r1, mlp_fn, mlp_s3, mlp_b, post_norm)
         tids, twts, hlat = _moe_router_fc1(xm, router_w01, corr_bias, scale_param, fc1_lat)
-        return r1, xm, pm2, cm2, tids, twts, hlat
+        return r1, xm, pm2, cm2, tids, twts, hlat, new_kv_lat_cache, new_ik_cache
 
     @jax.jit
     def moe_shared_expert(x_bf16, sh_w1, sh_w3, sh_w2):
@@ -593,28 +855,35 @@ def build_backbone_jits(lv8: np.ndarray, had128: np.ndarray, pallas_bf16_proj=No
     @jax.jit
     def final_contract_and_norm(res_m4h, hc_fn_4x16k, hc_scale1, hc_base4, final_norm_w):
         m = res_m4h.shape[0]
-        flat = res_m4h.reshape(m, 16384)
-        rms = 1.0 / (jnp.sqrt(jnp.mean(flat * flat, axis=-1, keepdims=True)) + 1e-6)
-        w4 = jax.nn.sigmoid(jnp.dot(flat, hc_fn_4x16k.T, preferred_element_type=jnp.float32) * rms * hc_scale1[0] + hc_base4[None, :])
-        x_h = jnp.einsum("ms,msh->mh", w4, res_m4h)
+        res_f32 = res_m4h.astype(jnp.bfloat16).astype(jnp.float32)
+        flat = res_f32.reshape(m, 16384)
+        rms = jax.lax.rsqrt(jnp.mean(flat * flat, axis=-1, keepdims=True) + 1e-6)
+        w4 = jax.nn.sigmoid(
+            jnp.dot(flat, hc_fn_4x16k.T, preferred_element_type=jnp.float32) * rms * hc_scale1[0] + hc_base4[None, :]
+        ) + 1e-6
+        x_h = jnp.einsum("ms,msh->mh", w4, res_f32).astype(jnp.bfloat16).astype(jnp.float32)
         return _rms_norm_bf16(x_h, final_norm_w)
 
     @jax.jit
-    def lm_head_multimax_argmax_hbm(h_bf16, lm_head_w, mm_ranges_dev, mm_ts_dev):
+    def lm_head_multimax_logits_hbm(h_bf16, lm_head_w, mm_ranges_dev, mm_ts_dev):
         logits = jnp.dot(h_bf16, lm_head_w.T, preferred_element_type=jnp.float32)
         a = jnp.maximum(mm_ranges_dev[0] - logits, 0.0)
         b = jnp.maximum(logits - mm_ranges_dev[1], 0.0)
         c = jnp.maximum(mm_ranges_dev[2] - logits, 0.0)
         d = jnp.maximum(logits - mm_ranges_dev[3], 0.0)
-        y = logits + mm_ts_dev[0] * a + mm_ts_dev[1] * b + mm_ts_dev[2] * (c * c) + mm_ts_dev[3] * (d * d)
+        return logits + mm_ts_dev[0] * a + mm_ts_dev[1] * b + mm_ts_dev[2] * (c * c) + mm_ts_dev[3] * (d * d)
+
+    @jax.jit
+    def lm_head_multimax_argmax_hbm(h_bf16, lm_head_w, mm_ranges_dev, mm_ts_dev):
+        y = lm_head_multimax_logits_hbm(h_bf16, lm_head_w, mm_ranges_dev, mm_ts_dev)
         return jnp.argmax(y, axis=-1).astype(jnp.int32)
 
     return {
         "embed_hbm": embed_lookup_hbm,
-        "l0_v6e": fused_l0_hca_dense_v6e,
-        "l0_v5e": fused_l0_hca_dense_v5e,
-        "hca_pre_v6e": fused_hca_pre_moe_v6e,
-        "hca_pre_v5e": fused_hca_pre_moe_v5e,
+        "l0_hca": fused_l0_hca_dense,
+        "l0_v6e": fused_l0_hca_dense,
+        "hca_pre": fused_hca_pre_moe,
+        "hca_pre_v6e": fused_hca_pre_moe,
         "dsa_pre": fused_dsa_pre_moe,
         "moe_shared": moe_shared_expert,
         "moe_post": fused_moe_combine_post,
@@ -624,8 +893,120 @@ def build_backbone_jits(lv8: np.ndarray, had128: np.ndarray, pallas_bf16_proj=No
         "xla_expert_bf16": xla_hlut4_expert_bf16,
         "xla_expert_int8": xla_hlut4_expert_int8,
         "final_norm": final_contract_and_norm,
+        "lm_head_logits_hbm": lm_head_multimax_logits_hbm,
         "lm_head_hbm": lm_head_multimax_argmax_hbm,
     }
+
+
+def init_kv_cache_300b(max_seq_len: int, n_layers: int = K_NUM_LAYERS) -> List[Tuple[object, ...]]:
+    cache: List[Tuple[object, ...]] = []
+    n_comp = max(1, max_seq_len // 128)
+    for l_idx in range(n_layers):
+        if l_idx in K_DSA_LAYERS:
+            ca = jax.device_put(jnp.zeros((max_seq_len, 576), dtype=jnp.bfloat16))
+            cb = jax.device_put(jnp.zeros((max_seq_len, 128), dtype=jnp.bfloat16))
+            cache.append((ca, cb))
+        else:
+            swa_k = jax.device_put(jnp.zeros((max_seq_len, 512), dtype=jnp.bfloat16))
+            comp_k = jax.device_put(jnp.zeros((n_comp, 512), dtype=jnp.bfloat16))
+            st_k = jax.device_put(jnp.zeros((128, 512), dtype=jnp.float32))
+            st_s = jax.device_put(jnp.zeros((128, 512), dtype=jnp.float32))
+            cache.append((swa_k, comp_k, st_k, st_s))
+    return cache
+
+
+def eval_routed_experts_xla(
+    x_rot,
+    tids,
+    twts,
+    get_expert_fn,
+    signs_mid,
+    exp_fn,
+    pad_m: Optional[int] = None,
+):
+    """Exact Top-10 routed expert evaluation via XLA/Pallas HLUT4."""
+    tids_np = np.asarray(tids, dtype=np.int32)
+    twts_np = np.asarray(twts, dtype=np.float32)
+    m_cur = x_rot.shape[0]
+    flat_eids = tids_np.ravel()
+    flat_wts = twts_np.ravel()
+    flat_toks = np.repeat(np.arange(m_cur, dtype=np.int32), tids_np.shape[1])
+    y_acc = jnp.zeros_like(x_rot, dtype=jnp.float32)
+    for eid in np.unique(flat_eids):
+        mask = flat_eids == int(eid)
+        toks_e = flat_toks[mask]
+        wts_e = flat_wts[mask]
+        q1, s1, q3, s3, q2, s2 = get_expert_fn(int(eid))
+        step = pad_m if (pad_m is not None and pad_m > 0) else len(toks_e)
+        for c0 in range(0, len(toks_e), step):
+            tk = toks_e[c0 : c0 + step]
+            wt = wts_e[c0 : c0 + step]
+            cur_n = len(tk)
+            x_in = x_rot[tk]
+            if pad_m is not None and cur_n < pad_m:
+                x_in = jnp.pad(x_in, ((0, pad_m - cur_n), (0, 0)))
+            ye = exp_fn(x_in, q1, s1, q3, s3, q2, s2, signs_mid)[:cur_n]
+            y_acc = y_acc.at[tk].add(ye * jnp.asarray(wt, dtype=jnp.float32)[:, None])
+    return y_acc
+
+
+def build_300b_layer_fns(
+    lv8: Optional[np.ndarray] = None,
+    had128: Optional[np.ndarray] = None,
+    pallas_bf16_proj=None,
+    pallas_int8_proj=None,
+) -> Dict[str, object]:
+    """Build single-chip 300B layer JITs + routed/KV helpers for inference and parity tests."""
+    lv8_arr = solve_lloyd_max_levels8() if lv8 is None else lv8
+    had_arr = make_hadamard_128() if had128 is None else had128
+    fns = build_backbone_jits(
+        lv8_arr, had_arr,
+        pallas_bf16_proj=pallas_bf16_proj,
+        pallas_int8_proj=pallas_int8_proj,
+    )
+    fns["init_kv_cache"] = init_kv_cache_300b
+    fns["eval_routed_experts_xla"] = eval_routed_experts_xla
+    return fns
+
+
+def lm_head_multimax_host_batch(
+    h_bf16,
+    lm_head_host: np.ndarray,
+    mm_ranges: np.ndarray,
+    mm_ts: np.ndarray,
+    chunk: int = 16384,
+    return_logits: bool = False,
+):
+    """Host-chunked LM head + MultiMax clamping fallback for Tier 2 (v5e1)."""
+    h_f32 = np.asarray(h_bf16.astype(jnp.float32))
+    m_cur = h_f32.shape[0]
+    v_tot = lm_head_host.shape[0]
+    logits_out = np.empty((m_cur, v_tot), dtype=np.float32) if return_logits else None
+    best_vals = np.full(m_cur, -1e30, dtype=np.float32)
+    best_ids = np.zeros(m_cur, dtype=np.int32)
+    for i0 in range(0, v_tot, chunk):
+        i1 = min(v_tot, i0 + chunk)
+        w_blk = (lm_head_host[i0:i1].astype(np.uint32) << 16).view(np.float32)
+        logits_blk = h_f32 @ w_blk.T
+        a = np.maximum(mm_ranges[0] - logits_blk, 0.0)
+        b = np.maximum(logits_blk - mm_ranges[1], 0.0)
+        c = np.maximum(mm_ranges[2] - logits_blk, 0.0)
+        d = np.maximum(logits_blk - mm_ranges[3], 0.0)
+        scores = (
+            logits_blk
+            + mm_ts[0] * a
+            + mm_ts[1] * b
+            + mm_ts[2] * (c * c)
+            + mm_ts[3] * (d * d)
+        )
+        if logits_out is not None:
+            logits_out[:, i0:i1] = scores
+        loc = np.argmax(scores, axis=1)
+        mx = scores[np.arange(m_cur), loc]
+        better = mx > best_vals
+        best_vals = np.where(better, mx, best_vals)
+        best_ids = np.where(better, i0 + loc, best_ids)
+    return (best_ids, logits_out) if return_logits else best_ids
 
 
 def benchmark_kvblk_shm(n_blocks: int = 16) -> Dict[str, object]:
@@ -674,6 +1055,80 @@ def benchmark_kvblk_shm(n_blocks: int = 16) -> Dict[str, object]:
         "restore_gb_s": round(total_gb / max(1e-6, t_r), 2),
         "restore_tok_s": round(total_toks / max(1e-6, t_r), 1),
     }
+
+
+def load_spine_layer_300b(
+    spine_dir: str,
+    l: int,
+    is_v6e: bool,
+    router_perm_row: Optional[np.ndarray] = None,
+    expert_bin_path: Optional[str] = None,
+) -> Dict[str, object]:
+    """Load one backbone layer spine (keeping attn.wo_a host-resident on Tier 2 v5e1)."""
+    spath = os.path.join(spine_dir, f"spine_layer_{l:02d}.safetensors")
+    is_dsa = l in K_DSA_LAYERS
+    with SafetensorsFile(spath) as st:
+        lw: Dict[str, object] = {
+            "is_dsa": is_dsa,
+            "in_norm": st_load_jax(st, "input_layernorm.weight"),
+            "post_norm": st_load_jax(st, "post_attention_layernorm.weight"),
+            "attn_mhc_fn": st_load_jax(st, "attn_mhc.mapping_proj.weight"),
+            "attn_mhc_s3": st_load_jax(st, "attn_mhc.hc_scale3"),
+            "attn_mhc_b": st_load_jax(st, "attn_mhc.bias"),
+            "mlp_mhc_fn": st_load_jax(st, "mlp_mhc.mapping_proj.weight"),
+            "mlp_mhc_s3": st_load_jax(st, "mlp_mhc.hc_scale3"),
+            "mlp_mhc_b": st_load_jax(st, "mlp_mhc.bias"),
+        }
+        if is_dsa:
+            for k_name, t_name in [
+                ("q_a", "attn.q_a"), ("q_a_norm", "attn.q_a_norm"), ("q_b", "attn.q_b"),
+                ("kv_a", "attn.kv_a"), ("kv_a_norm", "attn.kv_a_norm"), ("kv_b", "attn.kv_b"),
+                ("attn_sink", "attn.attn_sink"), ("vha_m", "attn.vha_m"),
+                ("gate_proj", "attn.gate_proj"), ("o_proj", "attn.o_proj"),
+                ("idx_wk", "attn.idx_wk"), ("idx_kn_w", "attn.idx_kn_w"), ("idx_kn_b", "attn.idx_kn_b"),
+                ("idx_wq_b", "attn.idx_wq_b"), ("idx_w_proj", "attn.idx_w_proj"),
+                ("fi_gate", "attn.flashindexer_gate"), ("fi_bias", "attn.flashindexer_bias"),
+            ]:
+                lw[k_name] = st_load_jax(st, t_name)
+        else:
+            for k_name, t_name in [
+                ("q_down", "attn.q_down"), ("q_norm", "attn.q_norm"), ("q_up", "attn.q_up"),
+                ("kv_proj", "attn.kv_proj"), ("kv_norm", "attn.kv_norm"),
+                ("comp_wkv", "attn.comp_wkv"), ("comp_wgate", "attn.comp_wgate"),
+                ("comp_ape", "attn.comp_ape"), ("comp_norm", "attn.comp_norm"),
+                ("attn_sink", "attn.attn_sink"), ("vha_m", "attn.vha_m"),
+                ("gate_proj", "attn.gate_proj"), ("o_proj", "attn.o_proj"),
+            ]:
+                lw[k_name] = st_load_jax(st, t_name)
+            if is_v6e:
+                lw["wo_a"] = st_load_jax(st, "attn.wo_a")
+                lw["wo_a_host"] = None
+            else:
+                lw["wo_a"] = None
+                lw["wo_a_host"] = st_load_host_bf16_u16(st, "attn.wo_a")
+        if l == 0:
+            lw["mlp_gate"] = st_load_jax(st, "mlp.gate")
+            lw["mlp_up"] = st_load_jax(st, "mlp.up")
+            lw["mlp_down"] = st_load_jax(st, "mlp.down")
+        else:
+            rw = _st_load_f32(st, "moe.router_w01")
+            cb = _st_load_f32(st, "moe.corr_bias")
+            sp = _st_load_f32(st, "moe.scale_param")
+            rw_p, cb_p, sp_p = permute_router_tensors(rw, cb, sp, router_perm_row)
+            lw["router_w01"] = jax.device_put(jnp.asarray(rw_p, dtype=jnp.float32))
+            lw["corr_bias"] = jax.device_put(jnp.asarray(cb_p, dtype=jnp.float32))
+            lw["scale_param"] = jax.device_put(jnp.asarray(sp_p, dtype=jnp.float32))
+            for k_name, t_name in [
+                ("fc1_lat", "moe.fc1_lat"), ("fc2_lat", "moe.fc2_lat"), ("lat_norm", "moe.lat_norm"),
+                ("sh_w1", "moe.sh_w1"), ("sh_w3", "moe.sh_w3"), ("sh_w2", "moe.sh_w2"),
+            ]:
+                lw[k_name] = st_load_jax(st, t_name)
+            if expert_bin_path is None:
+                raise ValueError(f"expert_bin_path is required to load WHT128 signs for layer {l}")
+            s_in_f32, s_mid_f32 = load_hlut4_header_signs(expert_bin_path)
+            lw["signs_in"] = jax.device_put(jnp.asarray(s_in_f32, dtype=jnp.float32))
+            lw["signs_mid"] = jax.device_put(jnp.asarray(s_mid_f32, dtype=jnp.float32))
+    return lw
 
 
 def main() -> int:
@@ -792,69 +1247,24 @@ def main() -> int:
         hc_head_fn = st_load_jax(st_sh, "model.mhc_contract.hc_head_fn")
         hc_head_scale = st_load_jax(st_sh, "model.mhc_contract.hc_head_scale")
         hc_head_base = st_load_jax(st_sh, "model.mhc_contract.hc_head_base")
-        mm_ranges = np.array(st_sh.tensor("model.lm_head.multimax_ranges"), dtype=np.float32)
-        mm_ts = np.array(st_sh.tensor("model.lm_head.multimax_ts"), dtype=np.float32)
+        mm_ranges = _st_load_f32(st_sh, "model.lm_head.multimax_ranges")
+        mm_ts = _st_load_f32(st_sh, "model.lm_head.multimax_ts")
         mm_ranges_dev = jax.device_put(jnp.asarray(mm_ranges, dtype=jnp.float32))
         mm_ts_dev = jax.device_put(jnp.asarray(mm_ts, dtype=jnp.float32))
 
-    layers_hbm: List[Dict[str, object]] = []
-    for l in range(K_NUM_LAYERS):
-        spath = os.path.join(spine_dir, f"spine_layer_{l:02d}.safetensors")
-        is_dsa = l in K_DSA_LAYERS
-        with SafetensorsFile(spath) as st:
-            lw: Dict[str, object] = {
-                "is_dsa": is_dsa,
-                "in_norm": st_load_jax(st, "input_layernorm.weight"),
-                "post_norm": st_load_jax(st, "post_attention_layernorm.weight"),
-                "attn_mhc_fn": st_load_jax(st, "attn_mhc.mapping_proj.weight"),
-                "attn_mhc_s3": st_load_jax(st, "attn_mhc.hc_scale3"),
-                "attn_mhc_b": st_load_jax(st, "attn_mhc.bias"),
-                "mlp_mhc_fn": st_load_jax(st, "mlp_mhc.mapping_proj.weight"),
-                "mlp_mhc_s3": st_load_jax(st, "mlp_mhc.hc_scale3"),
-                "mlp_mhc_b": st_load_jax(st, "mlp_mhc.bias"),
-            }
-            if is_dsa:
-                for k_name, t_name in [
-                    ("q_a", "attn.q_a"), ("q_a_norm", "attn.q_a_norm"), ("q_b", "attn.q_b"),
-                    ("kv_a", "attn.kv_a"), ("kv_a_norm", "attn.kv_a_norm"), ("kv_b", "attn.kv_b"),
-                    ("gate_proj", "attn.gate_proj"), ("o_proj", "attn.o_proj"),
-                    ("idx_wk", "attn.idx_wk"), ("idx_wq_b", "attn.idx_wq_b"), ("fi_gate", "attn.flashindexer_gate"),
-                ]:
-                    lw[k_name] = st_load_jax(st, t_name)
-                if is_v6e:
-                    for extra_t in ("attn.attn_sink", "attn.vha_m", "attn.idx_w_proj", "attn.idx_kn_w", "attn.idx_kn_b", "attn.flashindexer_bias"):
-                        if extra_t in st.hdr.tensors:
-                            lw[extra_t] = st_load_jax(st, extra_t)
-            else:
-                for k_name, t_name in [
-                    ("q_down", "attn.q_down"), ("q_norm", "attn.q_norm"), ("q_up", "attn.q_up"),
-                    ("kv_proj", "attn.kv_proj"), ("kv_norm", "attn.kv_norm"),
-                    ("comp_wkv", "attn.comp_wkv"), ("comp_wgate", "attn.comp_wgate"),
-                    ("gate_proj", "attn.gate_proj"), ("o_proj", "attn.o_proj"),
-                ]:
-                    lw[k_name] = st_load_jax(st, t_name)
-                if is_v6e:
-                    lw["wo_a"] = st_load_jax(st, "attn.wo_a")
-                    for extra_t in ("attn.attn_sink", "attn.vha_m", "attn.comp_ape", "attn.comp_norm"):
-                        if extra_t in st.hdr.tensors:
-                            lw[extra_t] = st_load_jax(st, extra_t)
-            if l == 0:
-                lw["mlp_gate"] = st_load_jax(st, "mlp.gate")
-                lw["mlp_up"] = st_load_jax(st, "mlp.up")
-                lw["mlp_down"] = st_load_jax(st, "mlp.down")
-            else:
-                for k_name, t_name in [
-                    ("router_w01", "moe.router_w01"), ("corr_bias", "moe.corr_bias"),
-                    ("scale_param", "moe.scale_param"), ("fc1_lat", "moe.fc1_lat"),
-                    ("fc2_lat", "moe.fc2_lat"), ("lat_norm", "moe.lat_norm"),
-                    ("sh_w1", "moe.sh_w1"), ("sh_w3", "moe.sh_w3"), ("sh_w2", "moe.sh_w2"),
-                ]:
-                    lw[k_name] = st_load_jax(st, t_name)
-                seed_in = 0x45524E35355F494E ^ ((l + 1) * 0x9E3779B97F4A7C15)
-                seed_mid = 0x45524E35355F4D44 ^ ((l + 1) * 0xBF58476D1CE4E5B9)
-                lw["signs_in"] = jax.device_put(jnp.asarray(signs_u64_to_f32(make_wht_signs_u64(K_LATENT, seed_in))))
-                lw["signs_mid"] = jax.device_put(jnp.asarray(signs_u64_to_f32(make_wht_signs_u64(K_INTER, seed_mid))))
-            layers_hbm.append(lw)
+    router_perm = load_router_perm(args.weight_root)
+    if router_perm is not None:
+        print(f"[300B-TPU] Loaded router_perm.bin shape={router_perm.shape} (slot->raw expert alignment)", flush=True)
+    layers_hbm: List[Dict[str, object]] = [
+        load_spine_layer_300b(
+            spine_dir,
+            l,
+            is_v6e=is_v6e,
+            router_perm_row=(router_perm[l] if (router_perm is not None and l > 0) else None),
+            expert_bin_path=(os.path.join(experts_dir, f"hlut4_layer_{l:02d}.bin") if l >= K_FIRST_MOE else None),
+        )
+        for l in range(K_NUM_LAYERS)
+    ]
 
     dspark_hbm: Dict[str, object] = {}
     dspark_path = os.path.join(spine_dir, "spine_dspark.safetensors")
@@ -875,7 +1285,7 @@ def main() -> int:
     had128 = make_hadamard_128()
     vmem_mib = 128 if is_v6e else 16
     pallas_bf16_proj, pallas_int8_proj = build_pallas_vmem_kernels(lv8, m_dim=64, vmem_mib=vmem_mib)
-    fns = build_backbone_jits(lv8, had128, pallas_bf16_proj=pallas_bf16_proj, pallas_int8_proj=pallas_int8_proj)
+    fns = build_300b_layer_fns(lv8, had128, pallas_bf16_proj=pallas_bf16_proj, pallas_int8_proj=pallas_int8_proj)
 
     unpack_workers = 8 if is_v6e else 4
     stage_batch = 8 if is_v6e else 4
@@ -943,75 +1353,81 @@ def main() -> int:
         if lm_head_w is not None:
             # 100% on-chip TPU HBM LM head + MultiMax + argmax (returns 4B int32 per token!)
             return np.asarray(fns["lm_head_hbm"](h_bf16, lm_head_w, mm_ranges_dev, mm_ts_dev))
-        h_f32 = np.asarray(h_bf16.astype(jnp.float32))
-        m_cur = h_f32.shape[0]
-        v_tot = lm_head_host.shape[0]
-        best_vals = np.full(m_cur, -1e30, dtype=np.float32)
-        best_ids = np.zeros(m_cur, dtype=np.int32)
-        chunk = 16384
-        for i0 in range(0, v_tot, chunk):
-            i1 = min(v_tot, i0 + chunk)
-            w_blk = (lm_head_host[i0:i1].astype(np.uint32) << 16).view(np.float32)
-            scores = h_f32 @ w_blk.T  # [M, chunk]
-            loc = np.argmax(scores, axis=1)
-            mx = scores[np.arange(m_cur), loc]
-            better = mx > best_vals
-            best_vals = np.where(better, mx, best_vals)
-            best_ids = np.where(better, i0 + loc, best_ids)
-        return best_ids
+        return lm_head_multimax_host_batch(h_bf16, lm_head_host, mm_ranges, mm_ts)
 
-    def run_layer_l0(res, lw):
-        if is_v6e:
-            return fns["l0_v6e"](
-                res, lw["attn_mhc_fn"], lw["attn_mhc_s3"], lw["attn_mhc_b"], lw["in_norm"],
-                lw["q_down"], lw["q_norm"], lw["q_up"], lw["kv_proj"], lw["kv_norm"],
-                lw["comp_wkv"], lw["comp_wgate"], lw["gate_proj"], lw["o_proj"], lw["wo_a"],
-                lw["mlp_mhc_fn"], lw["mlp_mhc_s3"], lw["mlp_mhc_b"], lw["post_norm"],
-                lw["mlp_gate"], lw["mlp_up"], lw["mlp_down"],
-            )
-        return fns["l0_v5e"](
+    def _stage_wo_a(lw: Dict[str, object]):
+        if lw["wo_a"] is not None:
+            return lw["wo_a"], None
+        staged = bf16_u16_to_jax(lw["wo_a_host"])
+        return staged, staged
+
+    def run_layer_l0(res, lw, kv_cache: List[Tuple[object, ...]], pos):
+        swa_k, comp_k, st_k, st_s = kv_cache[0]
+        wo_a_arg, staged_wo_a = _stage_wo_a(lw)
+        out, n_swa, n_comp, n_skv, n_ssc = fns["l0_hca"](
             res, lw["attn_mhc_fn"], lw["attn_mhc_s3"], lw["attn_mhc_b"], lw["in_norm"],
             lw["q_down"], lw["q_norm"], lw["q_up"], lw["kv_proj"], lw["kv_norm"],
-            lw["comp_wkv"], lw["comp_wgate"], lw["gate_proj"], lw["o_proj"],
+            lw["comp_wkv"], lw["comp_wgate"], lw["comp_ape"], lw["comp_norm"],
+            lw["attn_sink"], lw["vha_m"], lw["gate_proj"], lw["o_proj"], wo_a_arg,
             lw["mlp_mhc_fn"], lw["mlp_mhc_s3"], lw["mlp_mhc_b"], lw["post_norm"],
             lw["mlp_gate"], lw["mlp_up"], lw["mlp_down"],
+            swa_k, comp_k, st_k, st_s, pos,
         )
+        if staged_wo_a is not None:
+            out.block_until_ready()
+            if hasattr(staged_wo_a, "delete"):
+                staged_wo_a.delete()
+            del staged_wo_a
+        kv_cache[0] = (n_swa, n_comp, n_skv, n_ssc)
+        return out
 
-    def run_layer_pre_moe(res, lw):
+    def run_layer_pre_moe(res, lw, kv_cache: List[Tuple[object, ...]], l_idx: int, pos):
         if lw["is_dsa"]:
-            return fns["dsa_pre"](
+            ca, cb = kv_cache[l_idx]
+            r1, xm, pm2, cm2, tids, twts, hlat, nca, ncb = fns["dsa_pre"](
                 res, lw["attn_mhc_fn"], lw["attn_mhc_s3"], lw["attn_mhc_b"], lw["in_norm"],
                 lw["q_a"], lw["q_a_norm"], lw["q_b"], lw["kv_a"], lw["kv_a_norm"], lw["kv_b"],
-                lw["gate_proj"], lw["o_proj"], lw["idx_wk"], lw["idx_wq_b"], lw["fi_gate"],
+                lw["attn_sink"], lw["vha_m"], lw["gate_proj"], lw["o_proj"],
+                lw["idx_wk"], lw["idx_kn_w"], lw["idx_kn_b"], lw["idx_wq_b"], lw["idx_w_proj"],
+                lw["fi_gate"], lw["fi_bias"],
                 lw["mlp_mhc_fn"], lw["mlp_mhc_s3"], lw["mlp_mhc_b"], lw["post_norm"],
                 lw["router_w01"], lw["corr_bias"], lw["scale_param"], lw["fc1_lat"],
+                ca, cb, pos,
             )
-        if is_v6e:
-            return fns["hca_pre_v6e"](
-                res, lw["attn_mhc_fn"], lw["attn_mhc_s3"], lw["attn_mhc_b"], lw["in_norm"],
-                lw["q_down"], lw["q_norm"], lw["q_up"], lw["kv_proj"], lw["kv_norm"],
-                lw["comp_wkv"], lw["comp_wgate"], lw["gate_proj"], lw["o_proj"], lw["wo_a"],
-                lw["mlp_mhc_fn"], lw["mlp_mhc_s3"], lw["mlp_mhc_b"], lw["post_norm"],
-                lw["router_w01"], lw["corr_bias"], lw["scale_param"], lw["fc1_lat"],
-            )
-        return fns["hca_pre_v5e"](
+            kv_cache[l_idx] = (nca, ncb)
+            return r1, xm, pm2, cm2, tids, twts, hlat
+        swa_k, comp_k, st_k, st_s = kv_cache[l_idx]
+        wo_a_arg, staged_wo_a = _stage_wo_a(lw)
+        r1, xm, pm2, cm2, tids, twts, hlat, n_swa, n_comp, n_skv, n_ssc = fns["hca_pre"](
             res, lw["attn_mhc_fn"], lw["attn_mhc_s3"], lw["attn_mhc_b"], lw["in_norm"],
             lw["q_down"], lw["q_norm"], lw["q_up"], lw["kv_proj"], lw["kv_norm"],
-            lw["comp_wkv"], lw["comp_wgate"], lw["gate_proj"], lw["o_proj"],
+            lw["comp_wkv"], lw["comp_wgate"], lw["comp_ape"], lw["comp_norm"],
+            lw["attn_sink"], lw["vha_m"], lw["gate_proj"], lw["o_proj"], wo_a_arg,
             lw["mlp_mhc_fn"], lw["mlp_mhc_s3"], lw["mlp_mhc_b"], lw["post_norm"],
             lw["router_w01"], lw["corr_bias"], lw["scale_param"], lw["fc1_lat"],
+            swa_k, comp_k, st_k, st_s, pos,
         )
+        if staged_wo_a is not None:
+            r1.block_until_ready()
+            if hasattr(staged_wo_a, "delete"):
+                staged_wo_a.delete()
+            del staged_wo_a
+        kv_cache[l_idx] = (n_swa, n_comp, n_skv, n_ssc)
+        return r1, xm, pm2, cm2, tids, twts, hlat
 
     # ---- Warmup XLA + Pallas Mosaic VMEM compiles ----
     print("[300B-TPU] Warming up fused XLA spine + Pallas Mosaic VMEM compiles...", flush=True)
     t_warm0 = time.perf_counter()
+    max_seq = max(4096, int(args.prefill_m) + int(args.decode_steps) + 64)
     warm_ms = [1, 4, 8, args.prefill_m] if is_v6e else [1, args.prefill_m]
+    pos0 = jax.device_put(jnp.int32(0))
     for wm in warm_ms:
+        warm_kv = init_kv_cache_300b(max_seq, n_layers=8)
         w_res = embed_lookup(np.arange(1, 1 + wm, dtype=np.int32))
-        run_layer_l0(w_res, layers_hbm[0]).block_until_ready()
+        run_layer_l0(w_res, layers_hbm[0], warm_kv, pos0).block_until_ready()
         for wl in (1, 7):
             lw = layers_hbm[wl]
-            r1, xm, pm2, cm2, _, _, hlat = run_layer_pre_moe(w_res, lw)
+            r1, xm, pm2, cm2, _, _, hlat = run_layer_pre_moe(w_res, lw, warm_kv, wl, pos0)
             sho = fns["moe_shared"](xm, lw["sh_w1"], lw["sh_w3"], lw["sh_w2"])
             fns["moe_post"](r1, hlat, lw["lat_norm"], lw["fc2_lat"], sho, pm2, cm2).block_until_ready()
         h_fin_w = fns["final_norm"](w_res, hc_head_fn, hc_head_scale, hc_head_base, final_norm_w)
@@ -1019,7 +1435,7 @@ def main() -> int:
             fns["lm_head_hbm"](h_fin_w, lm_head_w, mm_ranges_dev, mm_ts_dev).block_until_ready()
         else:
             h_fin_w.block_until_ready()
-        del w_res, h_fin_w
+        del w_res, h_fin_w, warm_kv
 
     q1w, s1w, q3w, s3w, q2w, s2w = stage_expert_batch_hbm(1, [0])
     x_e64 = jax.device_put(jnp.zeros((64, K_LATENT), dtype=jnp.float32))
@@ -1041,11 +1457,13 @@ def main() -> int:
     t_warm_s = time.perf_counter() - t_warm0
     print(f"[300B-TPU] Warmup complete in {t_warm_s:.2f}s | prefill_backend={prefill_backend} stage_batch={stage_batch} | HBM={hbm_stats_gib()}", flush=True)
 
-    # ---- Benchmark A: Full 43-Layer 300B M=2,048 Prefill (Batched HBM Staging + Pallas VMEM BF16/INT8) ----
+    # ---- Benchmark A: Full 43-Layer 300B M=2,048 Prefill (Batched HBM Staging + Routed Top-10 Dispatch) ----
     pm_toks = np.arange(100, 100 + args.prefill_m, dtype=np.int32)
+    flat_toks_pf = np.repeat(np.arange(args.prefill_m, dtype=np.int32), K_TOPK)
     prefill_results = {}
     for mxu_mode in ("bf16", "int8"):
         exp_fn = exp_bf16_fn if mxu_mode == "bf16" else exp_int8_fn
+        pf_kv = init_kv_cache_300b(max_seq)
         res = embed_lookup(pm_toks)
         t_spine_acc = 0.0
         t_moe_tpu_acc = 0.0
@@ -1056,24 +1474,30 @@ def main() -> int:
             lw = layers_hbm[l]
             ts0 = time.perf_counter()
             if l == 0:
-                res = run_layer_l0(res, lw)
+                res = run_layer_l0(res, lw, pf_kv, pos0)
                 res.block_until_ready()
                 t_spine_acc += time.perf_counter() - ts0
                 continue
-            r1, xm, pm2, cm2, tids, twts, hlat = run_layer_pre_moe(res, lw)
+            r1, xm, pm2, cm2, tids, twts, hlat = run_layer_pre_moe(res, lw, pf_kv, l, pos0)
             sho = fns["moe_shared"](xm, lw["sh_w1"], lw["sh_w3"], lw["sh_w2"])
             x_rot = fns["wht128"](hlat, lw["signs_in"])
-            tids_np = np.asarray(tids)
+            tids_np = np.asarray(tids, dtype=np.int32)
+            twts_np = np.asarray(twts, dtype=np.float32)
             t_spine_acc += time.perf_counter() - ts0
 
-            uniq, cnts = np.unique(tids_np, return_counts=True)
+            flat_eids = tids_np.ravel()
+            flat_wts = twts_np.ravel()
+            uniq, cnts = np.unique(flat_eids, return_counts=True)
             order = np.argsort(-cnts)[:n_act]
             chosen_eids = [int(uniq[idx]) for idx in order]
+            expert_groups = {
+                eid: (flat_toks_pf[flat_eids == eid], flat_wts[flat_eids == eid])
+                for eid in chosen_eids
+            }
             batches = [chosen_eids[i : i + stage_batch] for i in range(0, len(chosen_eids), stage_batch)]
 
             y_acc = jnp.zeros_like(hlat)
             fut = stage_pool.submit(stage_expert_batch_hbm, l, batches[0])
-            ei_global = 0
             for b_idx, b_eids in enumerate(batches):
                 th0 = time.perf_counter()
                 q1_b, s1_b, q3_b, s3_b, q2_b, s2_b = fut.result()
@@ -1081,17 +1505,23 @@ def main() -> int:
                 if b_idx + 1 < len(batches):
                     fut = stage_pool.submit(stage_expert_batch_hbm, l, batches[b_idx + 1])
                 tm0 = time.perf_counter()
-                for k_in_b in range(len(b_eids)):
-                    off_r = (ei_global * 64) % args.prefill_m
-                    ye = exp_fn(
-                        x_rot[off_r : off_r + 64],
-                        q1_b[k_in_b], s1_b[k_in_b],
-                        q3_b[k_in_b], s3_b[k_in_b],
-                        q2_b[k_in_b], s2_b[k_in_b],
-                        lw["signs_mid"],
-                    )
-                    y_acc = y_acc.at[off_r : off_r + 64].add(ye * (1.0 / max(1, n_act)))
-                    ei_global += 1
+                for k_in_b, eid in enumerate(b_eids):
+                    toks_e, wts_e = expert_groups[eid]
+                    for c0 in range(0, len(toks_e), 64):
+                        tk = toks_e[c0 : c0 + 64]
+                        wt = wts_e[c0 : c0 + 64]
+                        cur_n = len(tk)
+                        x_in = x_rot[tk]
+                        if cur_n < 64:
+                            x_in = jnp.pad(x_in, ((0, 64 - cur_n), (0, 0)))
+                        ye = exp_fn(
+                            x_in,
+                            q1_b[k_in_b], s1_b[k_in_b],
+                            q3_b[k_in_b], s3_b[k_in_b],
+                            q2_b[k_in_b], s2_b[k_in_b],
+                            lw["signs_mid"],
+                        )[:cur_n]
+                        y_acc = y_acc.at[tk].add(ye * jnp.asarray(wt, dtype=jnp.float32)[:, None])
                 y_acc.block_until_ready()
                 t_moe_tpu_acc += time.perf_counter() - tm0
                 del q1_b, s1_b, q3_b, s3_b, q2_b, s2_b
@@ -1101,6 +1531,8 @@ def main() -> int:
             res.block_until_ready()
             t_spine_acc += time.perf_counter() - ts1
 
+        del pf_kv
+        gc.collect()
         t_p_tot = time.perf_counter() - t_p0
         tpu_compute_ms = (t_spine_acc + t_moe_tpu_acc) * 1000.0
         prefill_results[mxu_mode] = {
@@ -1122,6 +1554,7 @@ def main() -> int:
     # ---- Helper for Full 43-Layer M=1..8 Decode (Fused TPU Spine + C++ AVX-512F/AVX2 Overlap) ----
     def run_decode_bench(batch_m: int, n_steps: int, tag: str) -> Dict[str, object]:
         cur_toks = np.arange(1, 1 + batch_m, dtype=np.int32)
+        dec_kv = init_kv_cache_300b(max_seq)
         gen_seq: List[int] = []
         step_ms_list: List[float] = []
         cpu_moe_ms_tot = 0.0
@@ -1129,16 +1562,17 @@ def main() -> int:
         lm_head_ms_tot = 0.0
 
         for step in range(n_steps):
+            pos_st = jax.device_put(jnp.int32((step * batch_m) % max_seq))
             ts_step = time.perf_counter()
             res = embed_lookup(cur_toks)
             for l in range(K_NUM_LAYERS):
                 lw = layers_hbm[l]
                 ts0 = time.perf_counter()
                 if l == 0:
-                    res = run_layer_l0(res, lw)
+                    res = run_layer_l0(res, lw, dec_kv, pos_st)
                     tpu_spine_ms_tot += (time.perf_counter() - ts0) * 1000.0
                     continue
-                r1, xm, pm2, cm2, tids, twts, hlat = run_layer_pre_moe(res, lw)
+                r1, xm, pm2, cm2, tids, twts, hlat = run_layer_pre_moe(res, lw, dec_kv, l, pos_st)
                 tids_np = np.asarray(tids)
                 twts_np = np.asarray(twts)
                 hlat_np = np.asarray(hlat)
@@ -1171,6 +1605,7 @@ def main() -> int:
                     flush=True,
                 )
 
+        del dec_kv
         steady_ms = step_ms_list[2:] if len(step_ms_list) > 2 else step_ms_list
         mean_ms = float(np.mean(steady_ms))
         out = {

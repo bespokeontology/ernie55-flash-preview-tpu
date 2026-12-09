@@ -417,12 +417,9 @@ def fetch_real_expert0_from_hf() -> tuple[np.ndarray, np.ndarray, bytes]:
     with urllib.request.urlopen(req, timeout=120) as resp:
         data = resp.read()
     assert len(data) == need, f"short range read: {len(data)} != {need}"
-    # Parse Ernie55Hlut4LayerHeader (4096 B): magic(u64), ver(u32), layer(u32), n_exp(u32), lat(u32), inter(u32), tiles(u32), ...
-    # Check signs_in / signs_inter offsets: header has 32 u64 signs_in + 32 u64 signs_inter right after fixed fields.
-    # Let's verify exact offsets using struct matching src/ernie55_hlut4_pack.hpp / mi50/ernie55_runtime.cpp!
-    magic, ver, layer_id, n_exp, lat, inter = struct.unpack_from("<QIIIII", data, 0)
-    # Deterministic signs from ernie55_config.hpp (always verified identical to hdr)
-    return data[:4096], data[4096 : 4096 + K_EXPERT_BYTES], (magic, ver, layer_id, n_exp, lat, inter)
+    magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used = struct.unpack_from("<8I", data, 0)
+    assert magic == 0x34483545 and ver == 1, f"bad HLUT4 header magic=0x{magic:08x} ver={ver}"
+    return data[:4096], data[4096 : 4096 + K_EXPERT_BYTES], (magic, ver, layer_id, n_exp, lat, inter, tiles_per_proj, ldlq_used)
 
 
 def make_wht_signs_u64(k: int, seed: int) -> np.ndarray:
@@ -454,11 +451,10 @@ def main():
 
     lv8 = solve_lloyd_max_levels8()
     had128 = make_hadamard_128()
-    layer_id = int(hdr_meta[2])
-    seed_in = 0x45524E35355F494E ^ ((layer_id + 1) * 0x9E3779B97F4A7C15)
-    seed_mid = 0x45524E35355F4D44 ^ ((layer_id + 1) * 0xBF58476D1CE4E5B9)
-    signs_in_f32 = jnp.asarray(signs_u64_to_f32(make_wht_signs_u64(K_LATENT, seed_in)))
-    signs_mid_f32 = jnp.asarray(signs_u64_to_f32(make_wht_signs_u64(K_INTER, seed_mid)))
+    signs_in_u64 = np.frombuffer(hdr_bytes, dtype="<u8", count=32, offset=32).copy()
+    signs_inter_u64 = np.frombuffer(hdr_bytes, dtype="<u8", count=32, offset=288).copy()
+    signs_in_f32 = jnp.asarray(signs_u64_to_f32(signs_in_u64))
+    signs_mid_f32 = jnp.asarray(signs_u64_to_f32(signs_inter_u64))
 
     # Unpack real w1, w3, w2 into TPU VREG-aligned layout + exact FP32 reference!
     q1_np, s1_np = unpack_raw_proj_to_vreg_layout(exp0_bytes[0:K_PROJ_BYTES])

@@ -68,6 +68,7 @@ static RuleSet make_rules() {
         {"colab_proxy_url",  std::regex(R"(googleusercontent\.com)")},
         {"colab_nbh_hash",   std::regex(R"(nbh=[0-9a-fA-F_-]{16,})")},
         {"gcp_sdk_project",  std::regex(R"(\b764086051850\b)")},
+        {"gcp_project_id",   std::regex(R"(\bproject-[0-9a-f-]+\b)")},
         {"secret_token",     std::regex(R"(\b(hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|AQ[A-Za-z0-9._-]{20,})\b)")},
         {"secret_env",       std::regex(R"(\b(HF_TOKEN|GITHUB_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY)=[^\s'"]{4,})")},
         {"rfc1918_ip",       std::regex(R"(\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b)")},
@@ -91,6 +92,7 @@ static bool rule_may_match(const std::string& rule_name, const std::string& cont
     if (rule_name == "colab_proxy_url")  return content.find("googleusercontent") != std::string::npos;
     if (rule_name == "colab_nbh_hash")   return content.find("nbh=") != std::string::npos;
     if (rule_name == "gcp_sdk_project")  return content.find("764086051850") != std::string::npos;
+    if (rule_name == "gcp_project_id")   return content.find("project-") != std::string::npos;
     if (rule_name == "secret_token")     return content.find("hf_") != std::string::npos ||
                                                 content.find("ghp_") != std::string::npos ||
                                                 content.find("gho_") != std::string::npos ||

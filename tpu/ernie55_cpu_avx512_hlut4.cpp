@@ -185,16 +185,23 @@ const LloydMax16& lloyd_max16() {
             return 0.5 * (lo + hi);
         };
         LloydMax16 s{};
-        for (int i = 0; i < 8; ++i) s.levels[i] = pos_q(double(i) / 16.0);
-        for (int it = 0; it < 64; ++it) {
+        for (int i = 0; i < 8; ++i) s.levels[i] = pos_q((double(i) + 0.5) / 8.0);
+        for (int it = 0; it < 4000; ++it) {
             for (int i = 0; i < 7; ++i) s.thresholds[i] = 0.5 * (s.levels[i] + s.levels[i + 1]);
+            double max_delta = 0.0;
             for (int i = 0; i < 8; ++i) {
                 const double a = (i == 0) ? 0.0 : s.thresholds[i - 1];
-                const double b = (i == 7) ? 1.0 : s.thresholds[i];
-                const double mass = 2.0 * (gcdf(b) - gcdf(a));
-                const double num  = 2.0 * (gpdf(a) - gpdf(b));
-                if (mass > 0.0) s.levels[i] = num / mass;
+                const bool inf_b = (i == 7);
+                const double b = inf_b ? 1e308 : s.thresholds[i];
+                const double pb = inf_b ? 1.0 : gcdf(b);
+                const double fb = inf_b ? 0.0 : gpdf(b);
+                const double mass = 2.0 * (pb - gcdf(a));
+                const double num  = 2.0 * (gpdf(a) - fb);
+                const double c = (mass > 1e-30) ? (num / mass) : s.levels[i];
+                max_delta = std::max(max_delta, std::abs(c - s.levels[i]));
+                s.levels[i] = c;
             }
+            if (max_delta <= 1e-13) break;
         }
         for (int i = 0; i < 7; ++i) s.thresholds[i] = 0.5 * (s.levels[i] + s.levels[i + 1]);
         return s;

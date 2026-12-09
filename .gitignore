@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+tools/ernie55_hf_pull
+tools/tpu_sanitize_verifier
+tpu/libernie55_cpu_avx512_hlut4.so
+tpu/test_cpu_hlut4

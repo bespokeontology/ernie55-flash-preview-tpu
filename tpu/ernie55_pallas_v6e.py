@@ -186,11 +186,11 @@ def _norm_cdf(x: float) -> float:
     return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
-def lloyd_max16(iters: int = 64) -> Tuple[np.ndarray, np.ndarray]:
+def lloyd_max16(iters: int = 4000) -> Tuple[np.ndarray, np.ndarray]:
     """Return ``(levels[8], thresholds[7])`` in FP64, matching the C++ solver."""
     levels = np.zeros(8, dtype=np.float64)
     for i in range(8):
-        target = 0.5 * (1.0 + i / 16.0)
+        target = 0.5 * (1.0 + (i + 0.5) / 8.0)
         lo, hi = 0.0, 1.0
         while _norm_cdf(hi) < target:
             hi *= 2.0
@@ -206,13 +206,19 @@ def lloyd_max16(iters: int = 64) -> Tuple[np.ndarray, np.ndarray]:
     thresholds = np.zeros(7, dtype=np.float64)
     for _ in range(iters):
         thresholds = 0.5 * (levels[:-1] + levels[1:])
+        max_delta = 0.0
         for i in range(8):
             a = 0.0 if i == 0 else float(thresholds[i - 1])
-            b = 1.0 if i == 7 else float(thresholds[i])
-            mass = 2.0 * (_norm_cdf(b) - _norm_cdf(a))
-            num = 2.0 * (_norm_pdf(a) - _norm_pdf(b))
-            if mass > 0.0:
-                levels[i] = num / mass
+            inf_b = i == 7
+            pb = 1.0 if inf_b else _norm_cdf(float(thresholds[i]))
+            fb = 0.0 if inf_b else _norm_pdf(float(thresholds[i]))
+            mass = 2.0 * (pb - _norm_cdf(a))
+            num = 2.0 * (_norm_pdf(a) - fb)
+            c = (num / mass) if mass > 1e-30 else float(levels[i])
+            max_delta = max(max_delta, abs(c - float(levels[i])))
+            levels[i] = c
+        if max_delta <= 1e-13:
+            break
     thresholds = 0.5 * (levels[:-1] + levels[1:])
     return levels, thresholds
 
@@ -300,24 +306,10 @@ def wht128_tpu(x, signs_u64) -> np.ndarray:
 
 def wht128_tpu_jax(x, signs_u64):
     """JAX/XLA WHT128 (same math as :func:`wht128_tpu`)."""
-    import jax
     import jax.numpy as jnp
 
     k = x.shape[-1]
     s = jnp.asarray(signs_u64, dtype=jnp.uint64)
-    v = x.reshape(-1, k // kWhtBlock, kWhtBlock)
-    out = v
-    for stage in range(7):
-        length = 1 << stage
-        step = length << 1
-        idx = jnp.arange(kWhtBlock)
-        partner = (idx // step) * step + (idx + length) % step
-        a = out
-        b = jnp.take(out, partner, axis=-1)
-        out = jnp.where((idx % step) < length, a + b, a - b)
-    out = out * jnp.asarray(kInvSqrt128, dtype=out.dtype)
-    bits = jnp.arange(kWhtBlock, dtype=jnp.uint32)
-    flip = jnp.ones((kWhtBlock,), dtype=jnp.float32)
     s0 = s[:, 0]
     s1 = s[:, 1]
     f0 = jnp.stack(
@@ -329,8 +321,17 @@ def wht128_tpu_jax(x, signs_u64):
         axis=-1,
     )
     flip = jnp.concatenate([f0, f1], axis=-1) * -2.0 + 1.0
-    del bits
-    out = out * flip[None, :, :]
+    v = x.reshape(-1, k // kWhtBlock, kWhtBlock).astype(jnp.float32)
+    out = v * flip[None, :, :]
+    for stage in range(7):
+        length = 1 << stage
+        step = length << 1
+        idx = jnp.arange(kWhtBlock)
+        partner = (idx // step) * step + (idx + length) % step
+        a = out
+        b = jnp.take(out, partner, axis=-1)
+        out = jnp.where((idx % step) < length, a + b, a - b)
+    out = out * jnp.asarray(kInvSqrt128, dtype=out.dtype)
     return out.reshape(*x.shape)
 
 
@@ -503,36 +504,29 @@ def hlut4_expert_forward_tpu(x, tiles, signs_in, signs_inter,
         # absolute per-output-row scale `sc` is applied once in the VPU rescale
         # (`sc_rel = sc / sc_max` folded into `sc`), never inside the int8 LUT.
             n_out = nt * kTileDim
-            xq, xscale = _dyn_quant_int8(mat)
             acc = np.zeros((m, n_out), dtype=np.float64)
             shifts = np.arange(8, dtype=np.uint32) * 4
             lut_f = lut.astype(np.float64)
+            c_f = lut_f * (127.0 / float(np.max(np.abs(lut_f))))
             for k_blk in range(kt):
+                xb_i8, xscale = _dyn_quant_int8(mat[:, k_blk * kTileDim:(k_blk + 1) * kTileDim])
                 tile = tiles_m[:, k_blk]                                   # [nt] tiles
                 sc = f16_to_f32(tile["scales_f16"]).astype(np.float64)    # [nt, 8]
-                row_scale = sc[:, np.arange(kTileDim) >> 2].T.reshape(-1)  # [n_out]
-                sc_max = float(np.max(row_scale))
-                sc_rel = row_scale / sc_max if sc_max > 1e-30 else np.ones(n_out)
-                # 16-entry codes scaled to [-127, 127] by the GLOBAL max level.
-                code = np.clip(np.rint(lut_f * (127.0 / float(np.max(np.abs(lut_f))))),
-                               -127.0, 127.0)
+                row_scale = sc[:, np.arange(kTileDim) >> 2].reshape(-1)    # [n_out]
                 w_hi = np.empty((n_out, kTileDim), dtype=np.int8)
                 w_lo = np.empty((n_out, kTileDim), dtype=np.int8)
                 for r in range(kTileDim):
                     qrow = tile["q_nib4"][:, r * 4:r * 4 + 4].astype(np.uint32)
                     nib = ((qrow[..., None] >> shifts) & 0xF).reshape(nt, kTileDim)
-                    c = code[nib]                                            # [nt, 32]
-                    hi = np.rint(c / 127.0)
-                    lo = np.rint(c - hi * 127.0)
-                    w_hi[r::kTileDim, :] = np.clip(hi, -127.0, 127.0).astype(np.int8)
-                    w_lo[r::kTileDim, :] = np.clip(lo, -127.0, 127.0).astype(np.int8)
-                xb = xq[:, k_blk * kTileDim:(k_blk + 1) * kTileDim].astype(np.int32)
-                acc += (xb @ w_hi.T.astype(np.int32)) * 127.0
-                acc += (xb @ w_lo.T.astype(np.int32))
-                acc *= 1.0
-                acc += 0.0
-                # apply the per-output-row absolute scale for this K-tile
-                acc -= acc  # placeholder removed below
+                    c = c_f[nib]                                             # [nt, 32]
+                    hi = np.clip(np.rint(c), -127.0, 127.0)
+                    lo = np.clip(np.rint((c - hi) * 127.0), -127.0, 127.0)
+                    w_hi[r::kTileDim, :] = hi.astype(np.int8)
+                    w_lo[r::kTileDim, :] = lo.astype(np.int8)
+                xb = xb_i8.astype(np.int32)
+                dot_hi = (xb @ w_hi.T.astype(np.int32)).astype(np.float64)
+                dot_lo = (xb @ w_lo.T.astype(np.int32)).astype(np.float64) / 127.0
+                acc += (dot_hi + dot_lo) * (xscale.astype(np.float64) * int8_scale) * row_scale[None, :]
             return acc.astype(np.float32)
         w = unpack_u4_to_lut(tiles_m, lut)
         out = np.zeros((m, nt * kTileDim), dtype=np.float32)

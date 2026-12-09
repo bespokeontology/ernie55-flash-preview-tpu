@@ -1,0 +1,26 @@
+{
+  "mode": "pallas_parity_check",
+  "layer": 1,
+  "device_kind": "TPU v6 lite",
+  "num_chips": 8,
+  "has_pallas": true,
+  "kernel_256_pallas_vs_xla": {
+    "cosine": 1.0,
+    "max_abs": 0.0
+  },
+  "layer01_M135_pallas_vs_xla_prefill": {
+    "cosine": 1.0,
+    "max_abs": 0.0
+  },
+  "layer01_M135_pallas_vs_M1_seq": {
+    "cosine": 0.99732536,
+    "clean_cosine": 0.99996428,
+    "tail_128_134_cosine": 0.99996415,
+    "exact_tokens": 126,
+    "total_tokens": 135,
+    "exact_ratio": 0.9333,
+    "max_abs": 2.303451
+  },
+  "elapsed_s": 16.33,
+  "passed": true
+}
