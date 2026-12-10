@@ -1,0 +1,22 @@
+{
+  "repository": "bespokeontology/ernie55-flash-preview-tpu",
+  "release_tag": "v1.2.1-iso-kolmogorov-dumitrescu",
+  "checkpoint": "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4",
+  "upstream_parent": "baidu/ERNIE-5.5-Flash-Preview-BF16",
+  "source_receipt": "artifacts/gate_tpu_v6e8_all_hbm_receipt.json",
+  "source_receipt_sha256": "94702c3bf2518ecaf7b3b0c1910ce3a08da5d813cbd8252977905cf5eb726768",
+  "topology": "v6e-8-all-hbm",
+  "num_chips": 8,
+  "spine_gib": 18.411,
+  "experts_total_gib": 139.219,
+  "prefill_peak_tok_s": 11086.36,
+  "kvblk_restore_tok_s": 176737.8,
+  "wave18_dspark_hlut5_tpu_receipt_sha256": "59328158498e78f3dc282f68883deb238ee557af385b6c78695e3852c282c929",
+  "suite64_rope_1m_max_abs_err": 3.0e-08,
+  "post_header_median_kld_nats": 0.012301,
+  "wave18_dspark_hlut5_512e_kld_nats": 0.010282,
+  "live_tpu_boot_performed": false,
+  "gcp_tpu_zones_checked": 131,
+  "active_cloud_tpus": 0,
+  "cloud_spend_usd": 0.0
+}
