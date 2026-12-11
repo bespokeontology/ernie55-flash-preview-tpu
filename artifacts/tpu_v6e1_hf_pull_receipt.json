@@ -1,0 +1,10 @@
+{
+  "date": "2026-11-29",
+  "pull_wall_s": 140.14,
+  "shm_ram_fast_path": true,
+  "shm_used_gib_after": 139.22,
+  "shm_free_gib_after": 10.78,
+  "ssd_free_gib_after": 68.69,
+  "hf_cache_dir_created": false,
+  "failed_ranges": 0
+}
