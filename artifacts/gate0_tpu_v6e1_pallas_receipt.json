@@ -1,0 +1,47 @@
+{
+  "date": "2026-11-29",
+  "device_kind": "TPU v6 lite",
+  "usable_hbm_gib": 31.2461,
+  "jax_version": "0.6.2",
+  "libtpu_init_args": "--xla_tpu_scoped_vmem_limit_kib=65536 --xla_tpu_use_enhanced_launch_barrier=true",
+  "source_shard": "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4/experts_hlut4/hlut4_layer_01.bin[exp0]",
+  "int8_lut_scale": 0.021516452624103215,
+  "parity": {
+    "pallas_bf16_error": "INTERNAL: Mosaic failed to compile TPU kernel: infer-vector-layout: unsupported shape cast\n\nThe MLIR operation involved:\n  %183 = \"vector.shape_cast\"(%49) : (vector<32x256xbf16>) -> vector<32x1x256xbf16>\n\nPlease report a bug at: https://github.com/google/jax/issues/new?assignees=apaszke\n",
+    "pallas_int8_error": "INTERNAL: Mosaic failed to compile TPU kernel: infer-vector-layout: unsupported shape cast\n\nThe MLIR operation involved:\n  %187 = \"vector.shape_cast\"(%53) : (vector<32x256xbf16>) -> vector<32x1x256xbf16>\n\nPlease report a bug at: https://github.com/google/jax/issues/new?assignees=apaszke\n",
+    "xla_bf16_w1": {
+      "cos": 0.9999948,
+      "max_abs": 0.0080771
+    },
+    "xla_int8_w1": {
+      "cos": 0.9999375,
+      "max_abs": 0.0305163
+    }
+  },
+  "benchmarks": {
+    "M=8": {
+      "xla_bf16_ms": 0.0369,
+      "xla_bf16_tflops": 1.82,
+      "xla_int8_ms": 0.0475,
+      "xla_int8_tops": 1.41
+    },
+    "M=64": {
+      "xla_bf16_ms": 0.0375,
+      "xla_bf16_tflops": 14.33,
+      "xla_int8_ms": 0.0461,
+      "xla_int8_tops": 11.64
+    },
+    "M=512": {
+      "xla_bf16_ms": 0.0471,
+      "xla_bf16_tflops": 91.27,
+      "xla_int8_ms": 0.0524,
+      "xla_int8_tops": 81.96
+    },
+    "M=2048": {
+      "xla_bf16_ms": 0.085,
+      "xla_bf16_tflops": 202.18,
+      "xla_int8_ms": 0.0826,
+      "xla_int8_tops": 208.05
+    }
+  }
+}

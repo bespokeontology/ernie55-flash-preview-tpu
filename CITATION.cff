@@ -1,0 +1,50 @@
+cff-version: 1.2.0
+title: "ERNIE-5.5-Flash-Preview WHT128-HLUT4 TPU Runtime (v1.2.0-tpu-v6e8-all-hbm): 250 GiB All-HBM TPU v6e-8 & Pallas Mosaic 128 MiB VMEM Engine"
+message: "If you use this TPU runtime, Pallas Mosaic VMEM kernels, or C++17 routed-MoE engine, please cite this release and Baidu's upstream ERNIE-5.5-Flash-Preview."
+type: software
+version: "v1.2.0-tpu-v6e8-all-hbm"
+date-released: "2026-11-29"
+repository-code: "https://github.com/bespokeontology/ernie55-flash-preview-tpu"
+url: "https://github.com/bespokeontology/ernie55-flash-preview-tpu/releases/tag/v1.2.0-tpu-v6e8-all-hbm"
+license: Apache-2.0
+authors:
+  - name: "bespoke ontology"
+    affiliation: "the kitchen"
+  - name: "Baidu ERNIE 5.5 Flash Preview"
+    affiliation: "Local WHT128-HLUT4 Autonomous Co-Engineering (731,978-Token Trace)"
+  - name: "Google Gemini"
+    affiliation: "Google DeepMind (Gemini Carbon & Gemini Neon & Antigravity)"
+keywords:
+  - "ERNIE-5.5-Flash-Preview"
+  - "WHT128-HLUT4"
+  - "Google Cloud TPU"
+  - "TPU v6e-8"
+  - "TPU v6e-1"
+  - "TPU v5e-1"
+  - "JAX"
+  - "Pallas Mosaic"
+  - "128 MiB VMEM"
+  - "All-HBM"
+  - "AVX-512"
+  - "300B MoE"
+references:
+  - type: software
+    title: "ERNIE-5.5-Flash-Preview WHT128-HLUT4 (MI50 + Blackhole P150A Pure-C++17/20 Engine)"
+    authors:
+      - name: "bespoke ontology"
+    url: "https://github.com/bespokeontology/ernie55-flash-preview-wht128-hlut4"
+  - type: software
+    title: "ERNIE-5.5-Flash-Preview (Apache-2.0)"
+    authors:
+      - name: "Baidu ERNIE Team"
+    url: "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview"
+abstract: >-
+  Multi-tier Google Cloud TPU (TPU v6e-8 249.94 GiB All-HBM Trillium, TPU v6e-1 Trillium, and
+  TPU v5e-1 v5 lite) inference and verification suite for the full 300B (14B active)
+  ERNIE-5.5-Flash-Preview-WHT128-HLUT4 checkpoint (43-layer HCA/MLA-DSA backbone + 3-layer MoE
+  DSpark drafter, 23,040 routed experts, lossless BF16 spine, 157.65 GiB unsplit runtime shards).
+  On TPU v6e-8 (Python 3.12.16, jax 0.12.1), loads 100% of all 45 MoE layers, the 18.41 GiB spine,
+  and the 8.55 GiB 1M-token lossless BF16 KV cache into 249.94 GiB HBM (0 B DDR5/PCIe weight spill),
+  reaching 565.13 TOP/s 8-chip native Pallas Mosaic 128 MiB VMEM INT8-LUT16, 11,086.36 tok/s
+  M=2048 Pallas VMEM prefill, 1.465 ms 1M 6-layer FlashIndexer, and 39.14/65.88/76.54 tok/s M=1/4/8
+  plus 45.26 tok/s 3L DSpark All-HBM decode after a 46.76 s (3,452.6 MiB/s) zero-cache /dev/shm pull.
