@@ -1,0 +1,286 @@
+{
+  "date": "2026-11-29",
+  "model": "ERNIE-5.5-Flash-Preview-WHT128-HLUT4",
+  "checkpoint": "kapitoshkina-ai/ERNIE-5.5-Flash-Preview-WHT128-HLUT4",
+  "device_kind": "TPU v6 lite",
+  "topology": "v6e-8-all-hbm",
+  "num_chips": 8,
+  "jax_version": "0.12.1",
+  "prefill_kernel_backend": "pallas_vmem",
+  "ddr5_expert_spill_bytes": 0,
+  "pcie_weight_traffic_bytes": 0,
+  "budget_audit": {
+    "spine_files": 45,
+    "spine_gib": 18.411,
+    "expert_files": 45,
+    "experts_total_gib": 139.219
+  },
+  "load_spine_46L_s": 6.42,
+  "load_experts_45L_s": 45.53,
+  "hbm_after_spine": {
+    "num_chips": 8,
+    "per_chip_in_use_gib": 4.9635,
+    "per_chip_max_in_use_gib": 4.9636,
+    "per_chip_peak_gib": 4.9636,
+    "per_chip_limit_gib": 31.2422,
+    "total_in_use_gib": 39.7076,
+    "total_peak_gib": 39.7076,
+    "total_limit_gib": 249.9375
+  },
+  "hbm_after_all_45L_weights": {
+    "num_chips": 8,
+    "per_chip_in_use_gib": 23.9478,
+    "per_chip_max_in_use_gib": 23.9479,
+    "per_chip_peak_gib": 23.9479,
+    "per_chip_limit_gib": 31.2422,
+    "total_in_use_gib": 191.5826,
+    "total_peak_gib": 191.5826,
+    "total_limit_gib": 249.9375
+  },
+  "hbm_with_1m_lossless_kv": {
+    "num_chips": 8,
+    "per_chip_in_use_gib": 25.3765,
+    "per_chip_max_in_use_gib": 25.3767,
+    "per_chip_peak_gib": 28.4343,
+    "per_chip_limit_gib": 31.2422,
+    "total_in_use_gib": 203.0122,
+    "total_peak_gib": 227.4731,
+    "total_limit_gib": 249.9375
+  },
+  "prefill_all_hbm": {
+    "bf16": {
+      "m": 2048,
+      "layers": 43,
+      "backend": "pallas_vmem",
+      "experts_per_layer_eval": 64,
+      "slice_m_per_expert": 256,
+      "h2d_wait_ms": 0.0,
+      "mean_ms": 184.73,
+      "min_ms": 184.71,
+      "tok_s": 11086.36,
+      "hbm_gib": {
+        "num_chips": 8,
+        "per_chip_in_use_gib": 24.3091,
+        "per_chip_max_in_use_gib": 24.3093,
+        "per_chip_peak_gib": 28.4343,
+        "per_chip_limit_gib": 31.2422,
+        "total_in_use_gib": 194.4731,
+        "total_peak_gib": 227.4731,
+        "total_limit_gib": 249.9375
+      }
+    },
+    "int8": {
+      "m": 2048,
+      "layers": 43,
+      "backend": "pallas_vmem",
+      "experts_per_layer_eval": 64,
+      "slice_m_per_expert": 256,
+      "h2d_wait_ms": 0.0,
+      "mean_ms": 186.12,
+      "min_ms": 186.05,
+      "tok_s": 11003.84,
+      "hbm_gib": {
+        "num_chips": 8,
+        "per_chip_in_use_gib": 24.3091,
+        "per_chip_max_in_use_gib": 24.3093,
+        "per_chip_peak_gib": 28.4343,
+        "per_chip_limit_gib": 31.2422,
+        "total_in_use_gib": 194.4731,
+        "total_peak_gib": 227.4731,
+        "total_limit_gib": 249.9375
+      }
+    }
+  },
+  "long_context_1m_kv": {
+    "4096": {
+      "flashindexer_6L_ms": 1.509
+    },
+    "65536": {
+      "flashindexer_6L_ms": 1.469
+    },
+    "262144": {
+      "flashindexer_6L_ms": 1.37
+    },
+    "524288": {
+      "flashindexer_6L_ms": 1.318
+    },
+    "1048576": {
+      "flashindexer_6L_ms": 1.465
+    }
+  },
+  "decode_all_hbm": {
+    "bf16": {
+      "M=1": {
+        "batch_m": 1,
+        "steps": 32,
+        "steady_mean_ms": 25.55,
+        "min_ms": 24.16,
+        "steady_tok_s": 39.14,
+        "generated_tok0_sample": [
+          6077,
+          165439,
+          153020,
+          85436,
+          78695,
+          6544,
+          110327,
+          6843,
+          121403,
+          44155,
+          177302,
+          183240,
+          57686,
+          167866,
+          37677,
+          186314
+        ]
+      },
+      "M=4": {
+        "batch_m": 4,
+        "steps": 16,
+        "steady_mean_ms": 60.71,
+        "min_ms": 58.43,
+        "steady_tok_s": 65.88,
+        "generated_tok0_sample": [
+          70447,
+          23406,
+          31950,
+          48995,
+          195516,
+          156684,
+          188929,
+          130963,
+          71106,
+          157919,
+          110072,
+          30342,
+          20639,
+          57367,
+          124030,
+          30948
+        ]
+      },
+      "M=8": {
+        "batch_m": 8,
+        "steps": 16,
+        "steady_mean_ms": 104.52,
+        "min_ms": 102.19,
+        "steady_tok_s": 76.54,
+        "generated_tok0_sample": [
+          70447,
+          23406,
+          195599,
+          44867,
+          6603,
+          85592,
+          50277,
+          179007,
+          164590,
+          194705,
+          108106,
+          58969,
+          23406,
+          195599,
+          44867,
+          6603
+        ]
+      }
+    },
+    "int8": {
+      "M=1": {
+        "batch_m": 1,
+        "steps": 32,
+        "steady_mean_ms": 30.23,
+        "min_ms": 28.76,
+        "steady_tok_s": 33.08,
+        "generated_tok0_sample": [
+          44097,
+          168844,
+          71827,
+          13564,
+          38701,
+          177527,
+          176888,
+          3155,
+          14351,
+          8261,
+          127653,
+          8112,
+          57539,
+          175917,
+          108237,
+          7347
+        ]
+      },
+      "M=4": {
+        "batch_m": 4,
+        "steps": 16,
+        "steady_mean_ms": 79.06,
+        "min_ms": 76.14,
+        "steady_tok_s": 50.59,
+        "generated_tok0_sample": [
+          78025,
+          29934,
+          193223,
+          57690,
+          124055,
+          75830,
+          34252,
+          7819,
+          40484,
+          32031,
+          185878,
+          36913,
+          66417,
+          197746,
+          186927,
+          38419
+        ]
+      },
+      "M=8": {
+        "batch_m": 8,
+        "steps": 16,
+        "steady_mean_ms": 136.88,
+        "min_ms": 133.49,
+        "steady_tok_s": 58.45,
+        "generated_tok0_sample": [
+          78025,
+          151263,
+          5908,
+          75935,
+          185503,
+          177184,
+          115203,
+          167787,
+          106916,
+          198610,
+          107387,
+          23406,
+          76520,
+          194369,
+          92042,
+          38625
+        ]
+      }
+    }
+  },
+  "dspark_3L_all_hbm": {
+    "k_draft": 5,
+    "draft_3L_ms": 8.34,
+    "verify_43L_M6_ms": 107.65,
+    "cycle_ms": 115.99,
+    "eff_tok_s_at_60pct_acc": 34.49,
+    "eff_tok_s_at_75pct_acc": 40.95,
+    "eff_tok_s_at_85pct_acc": 45.26
+  },
+  "kvblk_shm": {
+    "blocks": 16,
+    "tokens": 32768,
+    "block_mib": 21.7,
+    "verified_blocks": 16,
+    "write_ms": 156.62,
+    "restore_ms": 185.4,
+    "restore_gb_s": 1.96,
+    "restore_tok_s": 176737.8
+  }
+}
