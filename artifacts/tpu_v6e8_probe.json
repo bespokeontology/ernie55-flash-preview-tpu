@@ -1,0 +1,13 @@
+{
+  "date": "2026-11-29",
+  "device_kind": "TPU v6 lite",
+  "device_count": 8,
+  "python_version": "3.12.16",
+  "jax_version": "0.12.1",
+  "per_chip_usable_hbm_gib": 31.2422,
+  "total_usable_hbm_gib": 249.9376,
+  "host_ram_gib": 1417.33,
+  "logical_vcpus": 180,
+  "shm_total_gib": 200.0,
+  "libtpu_init_args": "--xla_tpu_scoped_vmem_limit_kib=65536 --xla_tpu_use_enhanced_launch_barrier=true"
+}
